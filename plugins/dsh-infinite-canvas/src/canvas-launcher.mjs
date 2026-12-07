@@ -1,6 +1,38 @@
 import { randomUUID } from "node:crypto";
 
 export const appPath = "/plugins/dsh-infinite-canvas/app";
+const loopbackAddresses = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
+const loopbackHosts = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+
+export function isLoopbackAddress(address) {
+    return loopbackAddresses.has(address);
+}
+
+export function isLoopbackHost(host) {
+    if (typeof host !== "string" || !host.trim()) return false;
+    try {
+        return loopbackHosts.has(new URL(`http://${host}`).hostname.toLowerCase());
+    } catch {
+        return false;
+    }
+}
+
+export function admitConnection(ctx, req, res) {
+    const admission = ctx.connection.admit(req);
+    const rejection = typeof admission === "number"
+        ? admission
+        : admission === false
+            ? 403
+            : admission && typeof admission === "object"
+                ? (typeof admission.rejection === "number" ? admission.rejection : typeof admission.status === "number" ? admission.status : null)
+                : null;
+    if (rejection !== null) {
+        res.writeHead(rejection);
+        res.end();
+        return false;
+    }
+    return true;
+}
 
 export function installCanvasLauncher(ctx, ensureAgent, bindings, definitions = []) {
     const clients = new Map();
@@ -160,18 +192,12 @@ export function installCanvasLauncher(ctx, ensureAgent, bindings, definitions = 
             res.end();
             return false;
         }
-        if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress)) {
+        if (!isLoopbackAddress(req.socket.remoteAddress)) {
             res.writeHead(403);
             res.end();
             return false;
         }
-        const peer = ctx.connection.admit(req);
-        if (typeof peer === "number") {
-            res.writeHead(peer);
-            res.end();
-            return false;
-        }
-        return true;
+        return admitConnection(ctx, req, res);
     };
     const detachSession = (sessionId, stream) => {
         const streams = clients.get(sessionId);

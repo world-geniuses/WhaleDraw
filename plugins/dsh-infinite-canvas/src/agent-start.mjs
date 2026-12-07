@@ -69,8 +69,13 @@ export async function stopChild(child, { stopTimeoutMs = DEFAULT_STOP_TIMEOUT_MS
     await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, stopTimeoutMs))]);
 }
 
+/** 校验健康响应确实来自 Canvas Agent，避免把占用端口的其他服务误认成 Agent。 */
+export function isCanvasAgentHealth(health) {
+    return Boolean(health?.ok && health.app === "canvas-agent" && Number.isInteger(health.pid) && health.pid > 0);
+}
+
 /** 健康探测；探测自身也要有上限，否则同样会把调用方挂住。 */
 export async function probeHealth(url, { timeoutMs = DEFAULT_PROBE_TIMEOUT_MS, fetchImpl = fetch } = {}) {
     const response = await fetchImpl(`${url}/health`, { signal: AbortSignal.timeout(timeoutMs) });
-    return response.ok && (await response.json()).ok;
+    return response.ok && isCanvasAgentHealth(await response.json());
 }

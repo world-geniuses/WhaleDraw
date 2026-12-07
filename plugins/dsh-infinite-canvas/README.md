@@ -29,7 +29,7 @@ $version = (Get-Content ../../VERSION -Raw).Trim().TrimStart('v')
 Move-Item -LiteralPath "dist/dsh-infinite-canvas-$version.tgz" -Destination "dist/whaledraw-$version.tgz"
 ```
 
-构建会先从根目录 `VERSION` 同步包版本，pnpm 按内部包名生成压缩包后，仅将文件名改为 `dist/whaledraw-<版本号>.tgz`；Release 工作流执行相同改名。应用与 DSH 安装包使用同一个版本号；配套 Agent 使用独立版本号，构建时把已编译的程序、包元数据和提示词一并放入 `dist/agent`。独立 Agent 包仍在同一 Release 分发，DSH 安装不再依赖该 GitHub 附件。也可以在完成构建后执行 `npm pack --pack-destination dist`，由 `prepack` 重新构建，再按上面的命令改名。接收方执行：
+构建会先从根目录 `VERSION` 同步包版本，pnpm 按内部包名生成压缩包后，仅将文件名改为 `dist/whaledraw-<版本号>.tgz`；Release 工作流执行相同改名。应用与 DSH 安装包使用同一个版本号；配套 Canvas Agent 专注 DSH 专用通道，构建时直接内置到 `dist/agent`，不再单独分发独立 Agent 包。也可以在完成构建后执行 `npm pack --pack-destination dist`，由 `prepack` 重新构建，再按上面的命令改名。接收方执行：
 
 ```powershell
 dsh plugin --profile desktop add "file:<安装包的绝对路径>"
@@ -47,7 +47,7 @@ dsh plugin --profile desktop add "file:<安装包的绝对路径>"
 
 - 版本检查与在线更新日志读取公开的 `Prokint/WhaleDraw` 仓库；失败时保留安装包自带的日志，不显示为已确认最新。版本弹窗的「立即更新」仅在 DSH 内、存在新版本且 Release 安装包就绪时可点击；确认后插件先下载官方附件到当前 profile 的 `.plugin-manager/downloads/`，校验 Release 的 SHA-256，再交给 DSH 原生插件管理器从本地安装。安装器已尝试使用的包会保留，供 profile 后续重装依赖；未通过下载或校验的文件会清理。代码同步和冲突处理在本仓库完成，单独检查更新不会安装或替换代码。
 - 插件升级安装成功后显示「已安装，待重启」，由用户手动重启 DSH 使新版本生效。更新在 DSH 原生配置写锁内先检查安装运行记录，再保留整个旧 `node_modules` 和 profile 配置，从已校验的归档重建独立待更新副本。画布源码链接替换为不含本地依赖及嵌套链接的普通文件副本，原源码目标不参与删除；原生兼容性检查仍可读取安装前的依赖基线，不会把未改动的其他依赖误判为新安装。安装后逐文件对照官方包的 SHA-256 和文件清单，检查旧依赖与源码完整性，失败则保留失败目录并恢复旧依赖与配置。安装包缺失、网络失败或宿主拒绝安装会显示原因；不会改用任意第三方地址、低版本或未发布版本。
-- 更新备份保存在当前 profile 的 `.plugin-manager/downloads/<此次更新目录>/`，含 `previous-node_modules`、独立的 `dependencies-backup.tgz`、源码链接的 `source-backup.tgz`（存在外部源码时）、`recovery.json` 配置快照、归档 SHA-256 和状态。备份使用同步 tar 归档，期间当前安装进程可能短暂暂停响应；归档保留链接元数据，不跟随链接目标，并在安装前复查内容。备份不自动清理，重建待更新副本也会增加临时磁盘占用；安装期间其他插件文件可能暂时不可用，更新前结束使用它们的任务。若 `.plugin-manager/run.json` 仍存在，即使记录损坏或进程已结束，也会在备份前停止更新；须先确认该 profile 的所有安装进程已结束，再由 DSH 处理或人工核对运行记录，更新器不会自行删除。进程被强制结束或回滚不完整时，后续更新也会拒绝继续；需退出 DSH 和所有安装任务后，核对恢复记录与备份，人工恢复旧依赖和配置。程序不会覆盖并发修改的源码，也不能找回此前未备份且已删除的文件。
+- 更新备份保存在当前 profile 的 `.plugin-manager/downloads/<此次更新目录>/`，含 `previous-node_modules`、独立的 `dependencies-backup.tgz`、源码链接的 `source-backup.tgz`（存在外部源码时）、`recovery.json` 配置快照、归档 SHA-256 和状态。备份使用同步 tar 归档，期间当前安装进程可能短暂暂停响应；归档保留链接元数据，不跟随链接目标，并在安装前复查内容。成功更新后会保留最近 2 次成功更新的备份（以及当前 `package.json` 仍在引用的目录），更早的成功备份会自动清理；所有失败、回滚或未完成的记录与备份都不会自动清理。重建待更新副本仍会增加临时磁盘占用；安装期间其他插件文件可能暂时不可用，更新前结束使用它们的任务。若 `.plugin-manager/run.json` 仍存在，即使记录损坏或进程已结束，也会在备份前停止更新；须先确认该 profile 的所有安装进程已结束，再由 DSH 处理或人工核对运行记录，更新器不会自行删除。进程被强制结束或回滚不完整时，后续更新也会拒绝继续；需退出 DSH 和所有安装任务后，核对恢复记录与备份，人工恢复旧依赖和配置。程序不会覆盖并发修改的源码，也不能找回此前未备份且已删除的文件。
 
 ### v0.2.2 及更早版本首次升级
 
@@ -80,7 +80,7 @@ dsh plugin --profile desktop add "file:<安装包的绝对路径>"
 
 插件卸载时通过 Cordis effect 和插槽作用域撤销注册，不删除已保存的画布。已完成生产构建、本机 desktop 配置安装和真实 DSH 宿主 HTTP 检查：首页、内部路由、脚本、样式、图标、配置文件与节点插件清单均返回 200；缺失资源返回 404，不支持的方法返回 405。桌面界面交互及模型调用仍需人工验收。
 
-更新 link 安装的插件后，需要重新启动 DSH 桌面版，以便服务端重新读取前端静态资源；仅刷新画布页面无法更新缓存的文件列表。
+生产模式（`NODE_ENV=production`）下静态资源列表会被缓存，更新 `link:` 安装的插件后需要重新启动 DSH 使服务端重新读取构建产物；开发模式下静态资源按需读取磁盘。
 
 请检查：安装与侧栏入口、所有页面导航和刷新、画布保存后重新打开、素材上传与下载、复制粘贴、模型调用、启用的节点插件，以及卸载后重新安装的数据保留情况。
 

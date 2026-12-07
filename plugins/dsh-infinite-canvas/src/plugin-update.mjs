@@ -5,15 +5,18 @@ import { join } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { gt, valid } from "semver";
-import { appPath } from "./canvas-launcher.mjs";
+import { admitConnection, appPath, isLoopbackAddress } from "./canvas-launcher.mjs";
 import { installVerifiedBundle } from "./verified-install.mjs";
 
 const repository = "Prokint/WhaleDraw";
 const packageName = "dsh-infinite-canvas";
 const releasePackageName = "whaledraw";
 const updateStages = ["checking", "downloading", "verifying", "backing-up", "preparing", "installing", "checking-files"];
+export const DEFAULT_METADATA_TIMEOUT_MS = 15_000;
+export const DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS = 60_000;
+const DOWNLOAD_PROGRESS_INTERVAL_MS = 100;
 
-export function installPluginUpdater(ctx) {
+export function installPluginUpdater(ctx, { metadataTimeoutMs = DEFAULT_METADATA_TIMEOUT_MS, downloadIdleTimeoutMs = DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS } = {}) {
     const token = randomUUID();
     const abort = new AbortController();
     ctx.effect(() => () => abort.abort());
@@ -32,9 +35,17 @@ export function installPluginUpdater(ctx) {
         if (!currentVersion) throw new Error("当前插件构建版本无效，请重新安装插件包。");
         if (!gt(version, currentVersion)) return { version, available: false, reason: "当前插件已安装此版本或更高版本。" };
         const tag = `v${version}`;
-        const response = await fetch(`https://api.github.com/repos/${repository}/releases/tags/${encodeURIComponent(tag)}`, {
-            headers: { Accept: "application/vnd.github+json" }, cache: "no-store", signal,
-        });
+        const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(metadataTimeoutMs)]);
+        let response;
+        try {
+            response = await fetch(`https://api.github.com/repos/${repository}/releases/tags/${encodeURIComponent(tag)}`, {
+                headers: { Accept: "application/vnd.github+json" }, cache: "no-store", signal: requestSignal,
+            });
+        } catch (error) {
+            signal.throwIfAborted();
+            if (error?.name === "TimeoutError" || requestSignal.aborted) throw new Error("检查 Release 超时，请检查网络连接后重试。");
+            throw new Error("无法读取 Release，请检查网络后重试。");
+        }
         if (response.status === 404) return { version, available: false, reason: "该版本尚未发布可安装的 Release。" };
         if (!response.ok) throw new Error("无法读取 Release，请检查网络后重试。");
         const release = await response.json();
@@ -49,33 +60,36 @@ export function installPluginUpdater(ctx) {
         res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
         res.end(JSON.stringify(value));
     };
-    const sendProgress = (res, progress) => {
-        if (!res.destroyed && !res.writableEnded) res.write(`data: ${JSON.stringify(progress)}\n\n`);
+    const sendProgress = (client, progress) => {
+        if (client.res.destroyed || client.res.writableEnded) { progressClients.delete(client); return; }
+        try { client.res.write(`data: ${JSON.stringify(progress)}\n\n`); }
+        catch { progressClients.delete(client); }
     };
     for (const action of ["info", "install", "cancel", "progress"]) ctx.effect(() => ctx.webServer.register({
         kind: "exact", path: `${appPath}/plugin-update-${action}`,
         handler(req, res) {
-            const admission = ctx.connection.admit(req);
-            if ("rejection" in admission) { res.writeHead(admission.rejection); res.end(); return; }
-            if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress)) { res.writeHead(403); res.end(); return; }
+            if (!admitConnection(ctx, req, res)) return;
+            if (!isLoopbackAddress(req.socket.remoteAddress)) { res.writeHead(403); res.end(); return; }
             const method = ["info", "progress"].includes(action) ? "GET" : "POST";
             if (req.method !== method) { res.writeHead(405, { Allow: method }); res.end(); return; }
             if (!["info", "progress"].includes(action) && req.headers["x-dsh-update-token"] !== token) { res.writeHead(403); res.end(); return; }
             const manager = ctx.get("pluginManager");
             if (!manager) { respond(res, 503, { error: "DSH 插件管理器不可用，无法安装更新。" }); return; }
             const version = new URL(req.url, "http://localhost").searchParams.get("version");
+            const targetVersion = valid(version);
             if (action === "progress") {
-                if (!valid(version)) { respond(res, 400, { error: "更新版本无效。" }); return; }
+                if (!targetVersion) { respond(res, 400, { error: "更新版本无效。" }); return; }
                 res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store", Connection: "keep-alive" });
                 res.flushHeaders();
-                const client = { version: valid(version), res };
+                const client = { version: targetVersion, res };
                 progressClients.add(client);
                 res.on("close", () => progressClients.delete(client));
-                if (activeUpdate?.version === client.version) sendProgress(res, activeUpdate.progress);
+                res.on("error", () => progressClients.delete(client));
+                if (activeUpdate?.version === client.version) sendProgress(client, activeUpdate.progress);
                 return;
             }
             if (action === "cancel") {
-                if (!activeUpdate || activeUpdate.version !== valid(version)) { respond(res, 409, { error: "当前没有此版本正在更新。" }); return; }
+                if (!activeUpdate || activeUpdate.version !== targetVersion) { respond(res, 409, { error: "当前没有此版本正在更新。" }); return; }
                 activeUpdate.controller.abort(new DOMException("已取消更新。", "AbortError"));
                 respond(res, 200, { cancelRequested: true });
                 return;
@@ -86,14 +100,15 @@ export function installPluginUpdater(ctx) {
                 }).catch((error) => respond(res, 502, { error: error.message }));
                 return;
             }
+            if (!targetVersion) { respond(res, 400, { error: "更新版本无效，请重新检查更新。" }); return; }
             if (installing) { respond(res, 409, { error: "已有更新正在安装，请等待完成。" }); return; }
             installing = true;
-            activeUpdate = { version: valid(version), controller: new AbortController(), progress: { stage: "checking" } };
+            activeUpdate = { version: targetVersion, controller: new AbortController(), progress: { stage: "checking" } };
             const report = (stage, details = {}) => {
                 const index = stage === "waiting" ? updateStages.indexOf("backing-up") : updateStages.indexOf(stage);
                 const completedSteps = stage === "completed" ? updateStages.length : index < 0 ? activeUpdate.progress.completedSteps || 0 : index;
                 activeUpdate.progress = { stage, completedSteps, totalSteps: updateStages.length, ...details };
-                for (const client of progressClients) if (client.version === activeUpdate.version) sendProgress(client.res, activeUpdate.progress);
+                for (const client of [...progressClients]) if (client.version === activeUpdate.version) sendProgress(client, activeUpdate.progress);
             };
             const signal = AbortSignal.any([abort.signal, activeUpdate.controller.signal]);
             report("checking");
@@ -111,16 +126,37 @@ export function installPluginUpdater(ctx) {
                     let receivedBytes = 0;
                     const totalBytes = Number.isSafeInteger(info.size) && info.size > 0 ? info.size : undefined;
                     report("downloading", { receivedBytes, totalBytes });
+                    const downloadTimeout = new AbortController();
+                    const downloadSignal = AbortSignal.any([signal, downloadTimeout.signal]);
+                    let idleTimer;
+                    const resetIdleTimer = () => {
+                        clearTimeout(idleTimer);
+                        idleTimer = setTimeout(() => downloadTimeout.abort(new DOMException("下载安装包超时。", "TimeoutError")), downloadIdleTimeoutMs);
+                    };
+                    let lastProgressAt = 0;
                     try {
-                        const response = await fetch(info.url, { cache: "no-store", signal });
+                        resetIdleTimer();
+                        const response = await fetch(info.url, { cache: "no-store", signal: downloadSignal });
                         if (!response.ok || !response.body) throw new Error("下载失败");
                         const counter = new Transform({ transform(chunk, _encoding, next) {
                             receivedBytes += chunk.length;
-                            report("downloading", { receivedBytes, totalBytes });
+                            resetIdleTimer();
+                            const now = Date.now();
+                            if (now - lastProgressAt >= DOWNLOAD_PROGRESS_INTERVAL_MS || (totalBytes && receivedBytes >= totalBytes)) {
+                                lastProgressAt = now;
+                                report("downloading", { receivedBytes, totalBytes });
+                            }
                             next(null, chunk);
                         } });
-                        await pipeline(Readable.fromWeb(response.body), counter, createWriteStream(file, { flags: "wx" }), { signal });
-                    } catch { signal.throwIfAborted(); throw new Error("下载安装包失败，请检查 GitHub 网络连接后重试；尚未执行安装。"); }
+                        await pipeline(Readable.fromWeb(response.body), counter, createWriteStream(file, { flags: "wx" }), { signal: downloadSignal });
+                        if (receivedBytes > 0) report("downloading", { receivedBytes, totalBytes });
+                    } catch {
+                        signal.throwIfAborted();
+                        if (downloadTimeout.signal.aborted) throw new Error("下载安装包超时，请检查 GitHub 网络连接后重试；尚未执行安装。");
+                        throw new Error("下载安装包失败，请检查 GitHub 网络连接后重试；尚未执行安装。");
+                    } finally {
+                        clearTimeout(idleTimer);
+                    }
                     report("verifying");
                     const hash = createHash("sha256");
                     for await (const chunk of createReadStream(file, { signal })) hash.update(chunk);

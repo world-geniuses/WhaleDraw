@@ -5,7 +5,7 @@ import { useTranslation } from "react-i18next";
 import { useVersionCheck } from "@/hooks/use-version-check";
 import { APP_VERSION, IS_DSH_PLUGIN } from "@/constant/env";
 import { RELEASE_REPOSITORY, RELEASE_SOURCE_URL } from "@/services/api/releases";
-import { cancelPluginUpdate, fetchPluginUpdateInfo, installPluginUpdate, type PluginUpdateInfo, type PluginUpdateProgress } from "@/services/api/dsh-updates";
+import { cancelPluginUpdate, fetchPluginUpdateInfo, installPluginUpdate, subscribePluginUpdateProgress, type PluginUpdateInfo, type PluginUpdateProgress } from "@/services/api/dsh-updates";
 import { flushCanvasStorage } from "@/stores/canvas/use-canvas-store";
 
 function getTagColor(type: string) {
@@ -59,6 +59,24 @@ export function VersionReleaseModal({ className, style }: VersionReleaseModalPro
     const [updateError, setUpdateError] = useState("");
     const [updating, setUpdating] = useState(false);
     const [updateProgress, setUpdateProgress] = useState<PluginUpdateProgress | null>(null);
+    useEffect(() => {
+        if ((!open || checking) && !updating) setUpdateProgress(null);
+    }, [open, checking, updating]);
+    useEffect(() => {
+        if (!open || !IS_DSH_PLUGIN || !updateInfo?.installing || updating) return;
+        const controller = new AbortController();
+        const unsubscribe = subscribePluginUpdateProgress(updateInfo.version, (progress) => {
+            setUpdateProgress(progress);
+            if (["completed", "cancelled", "failed"].includes(progress.stage)) {
+                unsubscribe();
+                void fetchPluginUpdateInfo(updateInfo.version, controller.signal).then(setUpdateInfo).catch(() => {});
+            }
+        });
+        return () => {
+            controller.abort();
+            unsubscribe();
+        };
+    }, [open, updateInfo?.installing, updateInfo?.version, updating]);
     useEffect(() => {
         if (!open || checking || !IS_DSH_PLUGIN || error) return;
         const controller = new AbortController();

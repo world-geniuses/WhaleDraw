@@ -250,6 +250,25 @@ async function createGeminiVideoTask(config: AiConfig, model: string, prompt: st
     }
 }
 
+async function geminiVideoResultFromUri(uri: string, apiKey: string, options?: RequestOptions): Promise<VideoGenerationResult> {
+    // 优先通过请求头下载视频二进制，失败时仅在内存请求中尝试 query key，绝不把含密钥的 URL 回落写入画布节点。
+    try {
+        const response = await axios.get<Blob>(withLocalProxy(uri), {
+            headers: { "x-goog-api-key": apiKey },
+            responseType: "blob",
+            signal: options?.signal,
+        });
+        await assertVideoBlob(response.data);
+        return { blob: response.data };
+    } catch (error) {
+        if (axios.isCancel(error) || options?.signal?.aborted) throw error;
+    }
+    const queryUrl = uri.includes("key=") ? uri : `${uri}${uri.includes("?") ? "&" : "?"}key=${encodeURIComponent(apiKey)}`;
+    const response = await axios.get<Blob>(withLocalProxy(queryUrl), { responseType: "blob", signal: options?.signal });
+    await assertVideoBlob(response.data);
+    return { blob: response.data };
+}
+
 async function pollGeminiVideoTask(config: AiConfig, task: VideoGenerationTask, options?: RequestOptions): Promise<VideoGenerationTaskState> {
     try {
         const state = unwrapEnvelope((await axios.get<ApiEnvelope<GeminiVideoOperation>>(geminiOperationUrl(config, task.id), { headers: geminiVideoHeaders(config), signal: options?.signal })).data, apiText("videoTaskQueryFailed"));
@@ -257,8 +276,7 @@ async function pollGeminiVideoTask(config: AiConfig, task: VideoGenerationTask, 
         if (!state.done) return { status: "pending" };
         const uri = state.response?.generateVideoResponse?.generatedSamples?.[0]?.video?.uri;
         if (!uri) return { status: "failed", error: apiText("noPlayableVideo") };
-        const url = uri.includes("key=") ? uri : `${uri}${uri.includes("?") ? "&" : "?"}key=${config.apiKey}`;
-        return { status: "completed", result: await videoResultFromUrl(url, options) };
+        return { status: "completed", result: await geminiVideoResultFromUri(uri, config.apiKey, options) };
     } catch (error) {
         throw new Error(readAxiosError(error, apiText("videoTaskQueryFailed")));
     }

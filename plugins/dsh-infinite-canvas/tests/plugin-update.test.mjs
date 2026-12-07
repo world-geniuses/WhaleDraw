@@ -38,7 +38,7 @@ test("更新 HTTP 接口使用本地 Release 夹具验证鉴权、校验、回�
     await pack({ file, cwd: dirname(stage), gzip: true }, ["package"]);
     const bytes = await readFile(file);
     const digest = "sha256:" + createHash("sha256").update(bytes).digest("hex");
-    let mode = "valid", installs = 0, authenticated = true;
+    let mode = "valid", installs = 0, authenticated = true, admitReturnShape = "object";
     let downloadReady, installReady, finishInstall;
     const manager = {
         profile: { dir: profile },
@@ -65,13 +65,21 @@ test("更新 HTTP 接口使用本地 Release 夹具验证鉴权、校验、回�
         }, { stage: "install", target: file }); },
     };
     const nativeFetch = globalThis.fetch;
-    t.mock.method(globalThis, "fetch", async (url) => {
-        if (url === "https://api.github.com/repos/Prokint/WhaleDraw/releases/tags/v1.0.1") return Response.json({
-            tag_name: "v1.0.1", draft: false, prerelease: false,
-            assets: [{ name: "whaledraw-1.0.1.tgz", state: "uploaded", browser_download_url: "https://github.com/Prokint/WhaleDraw/releases/download/v1.0.1/whaledraw-1.0.1.tgz", size: bytes.length, digest: mode === "bad-hash" ? "sha256:" + "0".repeat(64) : digest }],
-        });
+    t.mock.method(globalThis, "fetch", async (url, init) => {
+        if (url === "https://api.github.com/repos/Prokint/WhaleDraw/releases/tags/v1.0.1") {
+            if (mode === "slow-metadata") {
+                return await new Promise((_resolve, reject) => {
+                    init?.signal?.addEventListener("abort", () => reject(init.signal.reason || new DOMException("aborted", "AbortError")), { once: true });
+                });
+            }
+            return Response.json({
+                tag_name: "v1.0.1", draft: false, prerelease: false,
+                assets: [{ name: "whaledraw-1.0.1.tgz", state: "uploaded", browser_download_url: "https://github.com/Prokint/WhaleDraw/releases/download/v1.0.1/whaledraw-1.0.1.tgz", size: bytes.length, digest: mode === "bad-hash" ? "sha256:" + "0".repeat(64) : digest }],
+            });
+        }
         assert.equal(url, "https://github.com/Prokint/WhaleDraw/releases/download/v1.0.1/whaledraw-1.0.1.tgz", "禁止访问未模拟的外部网络");
         if (mode === "slow-download") return new Response(new ReadableStream({ start(stream) { stream.enqueue(bytes.subarray(0, 1)); downloadReady(); } }));
+        if (mode === "stalled-download") return new Response(new ReadableStream({ start(stream) { stream.enqueue(bytes.subarray(0, 1)); } }));
         return new Response(bytes);
     });
     const routes = new Map(), dispose = [];
@@ -79,9 +87,9 @@ test("更新 HTTP 接口使用本地 Release 夹具验证鉴权、校验、回�
     installPluginUpdater({
         effect(fn) { dispose.push(fn()); },
         webServer: { register(route) { routes.set(route.path, route.handler); return () => routes.delete(route.path); } },
-        connection: { admit() { return authenticated ? { peer: {} } : { rejection: 401 }; } },
+        connection: { admit() { return authenticated ? { peer: {} } : admitReturnShape === "number" ? 401 : { rejection: 401 }; } },
         get() { return manager; },
-    });
+    }, { metadataTimeoutMs: 60, downloadIdleTimeoutMs: 80 });
     const server = createServer((req, res) => {
         const handler = routes.get(new URL(req.url, "http://localhost").pathname);
         if (handler) handler(req, res); else { res.writeHead(404); res.end(); }
@@ -109,8 +117,12 @@ test("更新 HTTP 接口使用本地 Release 夹具验证鉴权、校验、回�
         t.after(() => { lines.close(); input.destroy(); });
         return { events, done };
     };
-    await t.test("宿主拒绝未认证请求和进度订阅", async () => {
+    await t.test("宿主拒绝未认证请求和进度订阅（兼容对象与数字返回形态）", async () => {
         authenticated = false;
+        admitReturnShape = "object";
+        assert.equal((await request("info")).status, 401);
+        assert.equal((await request("progress")).status, 401);
+        admitReturnShape = "number";
         assert.equal((await request("info")).status, 401);
         assert.equal((await request("progress")).status, 401);
         authenticated = true;
@@ -126,6 +138,19 @@ test("更新 HTTP 接口使用本地 Release 夹具验证鉴权、校验、回�
     assert.equal(info.available, true);
     const options = { method: "POST", headers: { "X-DSH-Update-Token": info.token } };
     assert.equal((await request("cancel", options)).status, 409, "取消接口必须存在，无活动更新时应明确拒绝");
+    await t.test("非法版本安装请求在置状态前返回 400，超时后自动释放状态并允许重试", async () => {
+        assert.equal((await nativeFetch(base + "install?version=not-a-version", options)).status, 400);
+        mode = "slow-metadata";
+        const metaTimeout = await request("info");
+        assert.equal(metaTimeout.status, 502);
+        assert.match((await metaTimeout.json()).error, /检查 Release 超时/);
+        mode = "stalled-download";
+        const downloadTimeout = await request("install", options);
+        assert.equal(downloadTimeout.status, 502);
+        assert.match((await downloadTimeout.json()).error, /下载安装包超时/);
+        assert.equal(installs, 0);
+        mode = "valid";
+    });
     await t.test("取消下载会结束请求且不进入安装", async () => {
         mode = "slow-download";
         const progress = await observe();

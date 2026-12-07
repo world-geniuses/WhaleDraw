@@ -30,16 +30,32 @@ export function fetchPluginUpdateInfo(version: string, signal: AbortSignal) {
     return request<PluginUpdateInfo>("info", version, { signal });
 }
 
-export async function installPluginUpdate(info: PluginUpdateInfo, onProgress: (progress: PluginUpdateProgress) => void) {
-    const events = new EventSource(`${appPath}/plugin-update-progress?${new URLSearchParams({ version: info.version })}`);
-    let latest: PluginUpdateProgress = { stage: "checking" };
-    events.onmessage = (event) => { latest = JSON.parse(event.data); onProgress(latest); };
+export function subscribePluginUpdateProgress(
+    version: string,
+    onProgress: (progress: PluginUpdateProgress) => void,
+    initialStage: PluginUpdateProgress["stage"] = "checking",
+) {
+    const events = new EventSource(`${appPath}/plugin-update-progress?${new URLSearchParams({ version })}`);
+    let latest: PluginUpdateProgress = { stage: initialStage };
+    events.onmessage = (event) => {
+        try {
+            latest = JSON.parse(event.data);
+            onProgress(latest);
+        } catch {
+            // 忽略单条损坏事件，不中断后续进度接收。
+        }
+    };
     events.onerror = () => { events.close(); onProgress({ ...latest, disconnected: true }); };
+    return () => events.close();
+}
+
+export async function installPluginUpdate(info: PluginUpdateInfo, onProgress: (progress: PluginUpdateProgress) => void) {
+    const unsubscribe = subscribePluginUpdateProgress(info.version, onProgress);
     try {
         return await request<{ installed: true; version: string; restartRequired: boolean } | { cancelled: true; message: string }>("install", info.version, {
             method: "POST", headers: { "X-DSH-Update-Token": info.token },
         });
-    } finally { events.close(); }
+    } finally { unsubscribe(); }
 }
 
 export function cancelPluginUpdate(info: PluginUpdateInfo) {

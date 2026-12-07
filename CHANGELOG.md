@@ -2,6 +2,16 @@
 
 ## Unreleased
 
++ [调整] 专注 DSH 生态：移除 Codex、Claude、Codex Skills、独立 stdio MCP 与前端未使用的本地 Agent 面板代码，大幅精简插件依赖（移除 `@openai/codex`、`@modelcontextprotocol/sdk` 等），Release 仅打包内置 Agent 的 DSH 插件包。
+
++ [修复] 修复 DSH 自动更新的鉴权契约不一致、异步安装拦截遗漏、已生效后误回滚、护栏写入失败被吞、macOS 软链路径校验误报及 Windows 悬空软链问题，并增加版本查询（15 秒）与下载停滞（60 秒）超时保护。
+
++ [优化] DSH 更新完成后自动清理较早的成功备份（仅保留最近 2 次成功备份，保留所有失败记录），前端版本弹窗支持重开重置与后台更新自动同步进度。
+
++ [修复] Canvas Agent 增加健康身份校验（`app`/`pid`）、配置文件原子写入与损坏备份，收口本地 CORS 与恒定时间 token 校验，DSH 桥接配置增加本机 `Host` 头校验。
+
++ [修复] 前端提示词来源迁移至 `localForageStorage`，Gemini 视频下载不再回落保存含 API Key 的链接，并修复模型脚本编辑器 Ant Design v6 类型问题。
+
 ## v0.2.7
 
 + [修复] DSH 画布占用改由 Agent 实际连接决定，并在本轮任务结束时释放；人可随时查看，会话列表同步显示正在控制的画布。
