@@ -51,8 +51,23 @@ function setup(t, fetchResponse = async () => ({ ok: true, json: async () => nul
     class File extends Blob {
         constructor(parts, name, options) { super(parts, options); this.name = name; }
     }
+    class MockBroadcastChannel {
+        addEventListener() {}
+        postMessage() {}
+        close() {}
+    }
+    class MockMutationObserver {
+        observe() {}
+        disconnect() {}
+    }
+    const document = {
+        createElement: () => ({ textContent: "", remove() {} }),
+        head: { appendChild() {} },
+        body: {},
+        querySelectorAll: () => [],
+    };
     vm.runInNewContext(source, {
-        window, document: {}, EventSource, URLSearchParams, crypto: { randomUUID: () => "test-window" }, console,
+        window, document, EventSource, BroadcastChannel: MockBroadcastChannel, MutationObserver: MockMutationObserver, requestAnimationFrame: (cb) => cb(), URLSearchParams, crypto: { randomUUID: () => "test-window" }, console,
         Blob, File,
         fetch(url) { const request = new URL(url, "http://localhost"); requests.push(request); return fetchResponse(request); },
     });

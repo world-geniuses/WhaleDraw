@@ -404,3 +404,86 @@ test("Windows 文件编号精度碰撞不会把不同内容归档为同一硬链
     assert.equal(result.application, "restart-required", JSON.stringify(result));
     for (const [index, path] of paths.entries()) assert.equal(await readFile(path, "utf8"), `不同内容 ${index}`);
 });
+
+test("operation 返回 applied 后收到取消信号不回滚磁盘文件", async (t) => {
+    const f = await fixture(t);
+    const controller = new AbortController();
+    f.manager.installBundle = function (file) {
+        return this.change(async (result) => {
+            await f.installFiles();
+            result.bundle = name;
+            controller.abort(new DOMException("晚到的取消信号", "AbortError"));
+            return "applied";
+        }, { stage: "install", target: file });
+    };
+    const { file, directory } = await f.build("1.0.1");
+    const result = await installVerifiedBundle(f.manager, file, "1.0.1", directory, controller.signal);
+    assert.equal(result.application, "applied");
+    assert.equal(JSON.parse(await readFile(join(f.modules, name, "package.json"))).version, "1.0.1");
+    assert.equal(JSON.parse(await readFile(join(directory, "recovery.json"))).status, "installed");
+});
+
+test("异步调用 change 的 installBundle 仍能进入安全事务并恢复入口", async (t) => {
+    const f = await fixture(t);
+    const originalChange = f.manager.change;
+    f.manager.installBundle = async function (file) {
+        await Promise.resolve();
+        return this.change(async (result) => {
+            await f.installFiles();
+            result.bundle = name;
+            return "restart-required";
+        }, { stage: "install", target: file });
+    };
+    const { file, directory } = await f.build("1.0.1");
+    const result = await installVerifiedBundle(f.manager, file, "1.0.1", directory);
+    assert.equal(result.application, "restart-required");
+    assert.equal(f.manager.change, originalChange, "事务完成后必须还原 manager.change");
+    assert.equal(JSON.parse(await readFile(join(directory, "recovery.json"))).status, "installed");
+});
+
+test("保留最近 2 次成功更新备份，自动清理更早成功备份但不清理失败记录或外部源码", async (t) => {
+    const f = await fixture(t);
+    const failed = await f.build("1.0.0");
+    const originalInstall = f.manager.installBundle;
+    f.manager.installBundle = function (file) {
+        return this.change(async () => { throw new Error("模拟失败"); }, { stage: "install", target: file });
+    };
+    assert.equal((await installVerifiedBundle(f.manager, failed.file, "1.0.0", failed.directory)).application, "failed");
+    f.manager.installBundle = originalInstall;
+    const dirs = [];
+    for (const version of ["1.0.1", "1.0.2", "1.0.3"]) {
+        const next = await f.build(version);
+        assert.equal((await installVerifiedBundle(f.manager, next.file, version, next.directory)).application, "restart-required");
+        dirs.push(next.directory);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    await assert.rejects(lstat(dirs[0]), { code: "ENOENT" }, "第 3 次成功更新后应清理最早的成功备份");
+    assert.ok((await lstat(dirs[1])).isDirectory(), "倒数第 2 次成功备份应保留");
+    assert.ok((await lstat(dirs[2])).isDirectory(), "最新成功备份应保留");
+    assert.ok((await lstat(failed.directory)).isDirectory(), "失败回滚记录绝不自动清理");
+    assert.equal(await readFile(join(f.source, "keep.txt"), "utf8"), "源码必须保留");
+});
+
+test("rollback-incomplete 写盘全部失败时在内存阻断后续更新", async (t) => {
+    const f = await fixture(t);
+    const restore = f.manager.restoreFiles;
+    let failRollbackJournal = false;
+    f.manager.restoreFiles = async function (files) {
+        if (failRollbackJournal) throw new Error("模拟配置与记录同时写盘失败");
+        return restore.call(this, files);
+    };
+    f.manager.installBundle = function (file) {
+        return this.change(async () => {
+            failRollbackJournal = true;
+            throw new Error("模拟安装失败");
+        }, { stage: "install", target: file });
+    };
+    const first = await f.build("1.0.1");
+    t.mock.method(fs, "writeFileSync", () => { throw new Error("模拟同步写盘也失败"); });
+    const failedResult = await installVerifiedBundle(f.manager, first.file, "1.0.1", first.directory);
+    assert.equal(failedResult.application, "failed");
+    assert.match(failedResult.error.diagnostic, /回滚未完整完成/);
+    failRollbackJournal = false;
+    const second = await f.build("1.0.2");
+    await assert.rejects(installVerifiedBundle(f.manager, second.file, "1.0.2", second.directory), /上次回滚未完成记录写入失败/);
+});

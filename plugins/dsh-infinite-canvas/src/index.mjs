@@ -5,8 +5,8 @@ import sirv from "sirv";
 import { z } from "zod";
 import { loadConfig } from "../dist/agent/dist/config.js";
 import { dshToolDefinitions } from "../dist/agent/dist/agent/dsh.js";
-import { DEFAULT_PROBE_TIMEOUT_MS, probeHealth, resolveStartTimeout, stopChild, waitForReady } from "./agent-start.mjs";
-import { appPath, installCanvasLauncher } from "./canvas-launcher.mjs";
+import { DEFAULT_PROBE_TIMEOUT_MS, isCanvasAgentHealth, probeHealth, resolveStartTimeout, stopChild, waitForReady } from "./agent-start.mjs";
+import { appPath, installCanvasLauncher, isLoopbackAddress, isLoopbackHost } from "./canvas-launcher.mjs";
 import { installPluginUpdater } from "./plugin-update.mjs";
 
 export const name = "dsh-infinite-canvas";
@@ -36,7 +36,7 @@ export async function apply(ctx) {
         const config = loadConfig();
         const response = await fetch(`${config.url}/health`, { signal: AbortSignal.timeout(DEFAULT_PROBE_TIMEOUT_MS) });
         const health = response.ok ? await response.json() : null;
-        if (!health?.ok) throw new Error(`Canvas Agent 未能提供服务，请检查 ${config.url} 是否已被占用`);
+        if (!isCanvasAgentHealth(health)) throw new Error(`Canvas Agent 身份校验失败，请检查 ${config.url} 是否已被其它服务占用`);
         if (!health.dshChannel) throw new Error("Canvas Agent 不支持 DSH 专用通道，请安装配套的修复版 Agent 后重启 DSH");
         return config;
     }).finally(() => { agentReady = undefined; });
@@ -51,7 +51,7 @@ export async function apply(ctx) {
     installCanvasLauncher(ctx, ensureReady, domain.table("sessions"), dshToolDefinitions);
     installPluginUpdater(ctx);
     ctx.effect(() => () => { disposed = true; child?.kill(); });
-    const serve = sirv(appDirectory, { single: true, etag: true, dev: true });
+    const serve = sirv(appDirectory, { single: true, etag: true, dev: process.env.NODE_ENV !== "production" });
     ctx.effect(() => ctx.webServer.register({
         kind: "prefix",
         path: appPath,
@@ -64,7 +64,7 @@ export async function apply(ctx) {
             const url = new URL(req.url, "http://localhost");
             if (url.pathname === `${appPath}/bridge-config`) {
                 res.setHeader("Cache-Control", "no-store");
-                if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress)) {
+                if (!isLoopbackAddress(req.socket.remoteAddress) || !isLoopbackHost(req.headers.host)) {
                     res.writeHead(403);
                     res.end();
                     return;

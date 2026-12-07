@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { writeConfigFile, type CanvasAgentConfig } from "./config.js";
+import { loadConfig, writeConfigFile, type CanvasAgentConfig } from "./config.js";
 
 const sample: CanvasAgentConfig = { url: "http://127.0.0.1:17371", token: "test-token" };
 
@@ -49,6 +49,22 @@ test("writeConfigFile persists the config content", () => {
     try {
         writeConfigFile(base, file, sample);
         assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), sample);
+    } finally {
+        fs.rmSync(base, { recursive: true, force: true });
+    }
+});
+
+test("loadConfig backs up corrupt file instead of silently overwriting it", () => {
+    const base = makeTempBase();
+    const file = path.join(base, "canvas-agent.json");
+    const broken = "{broken json";
+    fs.writeFileSync(file, broken);
+    try {
+        const recovered = loadConfig(true, file);
+        assert.ok(recovered.token && recovered.url);
+        const backups = fs.readdirSync(base).filter((name) => name.startsWith("canvas-agent.json.corrupt-"));
+        assert.equal(backups.length, 1);
+        assert.equal(fs.readFileSync(path.join(base, backups[0]), "utf8"), broken);
     } finally {
         fs.rmSync(base, { recursive: true, force: true });
     }

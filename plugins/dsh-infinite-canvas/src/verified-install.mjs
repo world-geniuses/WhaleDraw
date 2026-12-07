@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { cp, lstat, mkdir, readFile, readdir, readlink, realpath, rename, stat, symlink, unlink } from "node:fs/promises";
-import { isAbsolute, join, posix, relative, sep } from "node:path";
+import fs, { createReadStream } from "node:fs";
+import { cp, lstat, mkdir, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, unlink } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, posix, relative, sep } from "node:path";
 import { c as pack, t as list, x as extract } from "tar";
 
 const packageName = "dsh-infinite-canvas";
+export const KEEP_SUCCESSFUL_BACKUPS = 2;
+const failedGuardByProfile = new Map();
 const backupOptions = {
     gzip: true, follow: false, strict: true, sync: true,
     // Windows 文件编号超出 Number 精度时会被误判为硬链接，备份改为逐文件保存。
@@ -75,6 +77,14 @@ function inside(root, path) {
     return part && !isAbsolute(part) && part !== ".." && !part.startsWith(".." + sep);
 }
 
+async function resolvePath(file) {
+    try { return await realpath(file); }
+    catch (error) {
+        if (error.code !== "ENOENT") throw error;
+        return join(await realpath(dirname(file)), basename(file));
+    }
+}
+
 async function assertNoInterruptedUpdate(downloads) {
     for (const entry of await readdir(downloads, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue;
@@ -118,6 +128,31 @@ async function readPackage(file, version, directory) {
     return inventory(root);
 }
 
+async function pruneSuccessfulBackups(downloads, currentDirectory, profile) {
+    const manifestText = await readFile(join(profile, "package.json"), "utf8").catch(() => "");
+    const installed = [];
+    for (const entry of await readdir(downloads, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const dir = join(downloads, entry.name);
+        if (!inside(downloads, dir) || (await lstat(dir)).isSymbolicLink()) continue;
+        const journal = join(dir, "recovery.json");
+        const journalStat = await exists(journal);
+        if (!journalStat?.isFile()) continue;
+        let record;
+        try { record = JSON.parse(await readFile(journal, "utf8")); }
+        catch { continue; }
+        if (record.formatVersion !== 1 || record.status !== "installed") continue;
+        const resolved = await realpath(dir).catch(() => dir);
+        installed.push({ dir: resolved, mtimeMs: journalStat.mtimeMs, keep: resolved === currentDirectory || manifestText.includes(entry.name) });
+    }
+    installed.sort((left, right) => Number(right.keep) - Number(left.keep) || right.mtimeMs - left.mtimeMs);
+    let kept = 0;
+    for (const item of installed) {
+        if (item.keep || kept < KEEP_SUCCESSFUL_BACKUPS) { kept++; continue; }
+        await rm(item.dir, { recursive: true, force: true }).catch(() => {});
+    }
+}
+
 // 使用原生 change 的写锁包住备份、pnpm、文件复查和回滚，不另外启动安装器。
 export async function installVerifiedBundle(manager, file, version, directory, signal, onProgress = () => {}) {
     signal?.throwIfAborted();
@@ -125,8 +160,12 @@ export async function installVerifiedBundle(manager, file, version, directory, s
         throw new Error("当前 DSH 不支持安全更新事务，尚未执行安装。请升级 DSH 后重试。");
     }
     const profile = await realpath(manager.profile.dir);
+    if (failedGuardByProfile.has(profile)) {
+        throw new Error(`上次回滚未完成记录写入失败，已停止更新。请人工检查备份：${failedGuardByProfile.get(profile)}`);
+    }
     directory = await realpath(directory);
-    if (!inside(join(profile, ".plugin-manager", "downloads"), directory)) throw new Error("更新工作目录无效，尚未执行安装。");
+    const downloads = join(profile, ".plugin-manager", "downloads");
+    if (!inside(downloads, directory)) throw new Error("更新工作目录无效，尚未执行安装。");
     const expected = await readPackage(file, version, directory);
     signal?.throwIfAborted();
     const modules = join(profile, "node_modules");
@@ -134,14 +173,21 @@ export async function installVerifiedBundle(manager, file, version, directory, s
     const previous = join(directory, "previous-node_modules");
     const change = manager.change;
     let intercepted = false;
+    let restored = false;
+    const restoreChange = () => {
+        if (restored) return;
+        restored = true;
+        manager.change = change;
+    };
     onProgress("waiting");
     manager.change = function (operation, request, reason) {
         if (request.stage !== "install" || request.target !== file) return change.call(this, operation, request, reason);
         intercepted = true;
+        restoreChange();
         return change.call(this, async (result) => {
             if (signal?.aborted) return "cancelled";
             onProgress("backing-up");
-            await assertNoInterruptedUpdate(join(profile, ".plugin-manager", "downloads"));
+            await assertNoInterruptedUpdate(downloads);
             const runRecord = join(profile, ".plugin-manager", "run.json");
             // 原生运行检查发生在 runPnpm 内，不能等移动依赖后才发现遗留进程。
             if (await exists(runRecord)) throw new Error(`DSH 安装运行记录尚未清理，已停止更新。请确认该 profile 的所有安装进程已结束，再由 DSH 处理或人工核对记录：${runRecord}`);
@@ -163,13 +209,15 @@ export async function installVerifiedBundle(manager, file, version, directory, s
             const workspace = join(profile, "pnpm-workspace.yaml");
             files.set(workspace, (await exists(workspace)) ? await readFile(workspace, "utf8") : undefined);
             if (this.profile.patchPath) files.set(this.profile.patchPath, (await exists(this.profile.patchPath)) ? await readFile(this.profile.patchPath, "utf8") : undefined);
-            for (const path of files.keys()) if (!inside(profile, path)) throw new Error("配置备份路径超出当前 profile，已停止更新。");
+            for (const path of files.keys()) if (!inside(profile, await resolvePath(path))) throw new Error("配置备份路径超出当前 profile，已停止更新。");
             let sourceArchiveSHA = null;
-            const saveJournal = (status) => this.restoreFiles(new Map([[join(directory, "recovery.json"), JSON.stringify({
+            const journalFile = join(directory, "recovery.json");
+            const buildJournal = (status) => JSON.stringify({
                 formatVersion: 1, status, profile, version, files: [...files].map(([path, text]) => [path, text ?? null]),
                 previousInventory: createHash("sha256").update(before).digest("hex"),
                 source: externalSource ? source : null, sourceArchiveSHA, dependencyArchiveSHA,
-            }, null, 2)]]));
+            }, null, 2);
+            const saveJournal = (status) => this.restoreFiles(new Map([[journalFile, buildJournal(status)]]));
             if (externalSource) {
                 const copy = join(directory, "source-backup.tgz");
                 await pack({ ...backupOptions, file: copy, cwd: source }, ["."]);
@@ -189,7 +237,11 @@ export async function installVerifiedBundle(manager, file, version, directory, s
                 // tar 无法在普通 Windows 权限下重建 junction，链接按已校验清单单独恢复。
                 await extract({ file: dependencyArchive, cwd: modules, strict: true, filter: (_path, entry) => entry.type !== "SymbolicLink" });
                 for (const [path, [type, link]] of JSON.parse(before)) if (type === "link") {
-                    const kind = process.platform === "win32" ? ((await stat(join(previous, path))).isDirectory() ? "junction" : "file") : undefined;
+                    let kind;
+                    if (process.platform === "win32") {
+                        try { kind = (await stat(join(previous, path))).isDirectory() ? "junction" : "file"; }
+                        catch (error) { if (error.code === "ENOENT") kind = "file"; else throw error; }
+                    }
                     await symlink(link, join(modules, path), kind);
                 }
                 if (await inventory(modules) !== before) throw new Error("待更新依赖副本复查失败。");
@@ -201,16 +253,16 @@ export async function installVerifiedBundle(manager, file, version, directory, s
                 signal?.throwIfAborted();
                 onProgress("installing");
                 const application = await operation(result);
-                signal?.throwIfAborted();
+                if (application !== "applied") signal?.throwIfAborted();
                 onProgress("checking-files");
                 if (!["applied", "restart-required"].includes(application) || result.bundle !== packageName) throw new Error("DSH 未确认安装成功。");
                 const installed = await exists(target);
                 if (!installed || !inside(modules, await realpath(target))) throw new Error("新插件安装目录异常。");
                 if (await inventory(target, true) !== expected) throw new Error("安装后文件复查失败：文件缺失、被修改或多出文件。");
                 if (await inventory(previous) !== before || (externalSource && await inventory(source) !== sourceBefore)) throw new Error("旧依赖或源码完整性复查失败。");
-                signal?.throwIfAborted();
+                if (application !== "applied") signal?.throwIfAborted();
                 await saveJournal("installed");
-                signal?.throwIfAborted();
+                await pruneSuccessfulBackups(downloads, directory, profile).catch(() => {});
                 return application;
             } catch (error) {
                 onProgress("rolling-back");
@@ -229,7 +281,17 @@ export async function installVerifiedBundle(manager, file, version, directory, s
                     if (await inventory(modules) !== before || (externalSource && await inventory(source) !== sourceBefore)) throw new Error("原文件内容发生变化，请从备份人工恢复，避免覆盖并发修改。");
                     await saveJournal("rolled-back");
                 } catch (rollbackError) {
-                    await saveJournal("rollback-incomplete").catch(() => {});
+                    const payload = buildJournal("rollback-incomplete");
+                    try {
+                        try {
+                            await this.restoreFiles(new Map([[journalFile, payload]]));
+                        } catch {
+                            await this.restoreFiles(new Map([[journalFile, payload]])).catch(() => fs.writeFileSync(journalFile, payload, "utf8"));
+                        }
+                    } catch (guardError) {
+                        failedGuardByProfile.set(profile, directory);
+                        console.error(`无法写入未完成回滚标记 ${journalFile}，请人工创建并写入：\n${payload}`, guardError);
+                    }
                     throw new Error(`${error.message} 回滚未完整完成：${rollbackError.message}。备份保留在 ${directory}，请勿继续更新。`);
                 }
                 if (signal?.aborted && error === signal.reason) return "cancelled";
@@ -240,10 +302,19 @@ export async function installVerifiedBundle(manager, file, version, directory, s
     let pending;
     try {
         pending = manager.installBundle(file, { enabled: true });
-    } finally {
-        // installBundle 同步提交 operation；立刻恢复入口，避免影响并行的管理请求。
-        manager.change = change;
+    } catch (error) {
+        restoreChange();
+        throw error;
     }
-    if (!intercepted) throw new Error("DSH 安装接口未进入安全事务，请停止更新。");
+    await Promise.resolve();
+    if (!intercepted) {
+        try {
+            const result = await pending;
+            if (!intercepted) throw new Error("DSH 安装接口未进入安全事务，请停止更新。");
+            return result;
+        } finally {
+            restoreChange();
+        }
+    }
     return pending;
 }

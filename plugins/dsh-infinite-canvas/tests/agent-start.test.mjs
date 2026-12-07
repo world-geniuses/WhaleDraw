@@ -3,7 +3,8 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 
-import { DEFAULT_PROBE_TIMEOUT_MS, DEFAULT_START_TIMEOUT_MS, DEFAULT_STOP_TIMEOUT_MS, probeHealth, resolveStartTimeout, stopChild, waitForReady } from "../src/agent-start.mjs";
+import { DEFAULT_PROBE_TIMEOUT_MS, DEFAULT_START_TIMEOUT_MS, DEFAULT_STOP_TIMEOUT_MS, isCanvasAgentHealth, probeHealth, resolveStartTimeout, stopChild, waitForReady } from "../src/agent-start.mjs";
+import { isLoopbackHost } from "../src/canvas-launcher.mjs";
 
 /** 假子进程：stdout/stderr 是真流，exit/kill 由测试驱动。 */
 function fakeChild({ exitCode = null } = {}) {
@@ -78,13 +79,13 @@ test("stopChild 会收掉还活着的子进程，已退出的直接跳过", asyn
     await stopChild(undefined);
 });
 
-test("probeHealth 依 ok 字段判定，并且带上探测超时", async () => {
+test("probeHealth 校验 Canvas Agent 身份与 ok 字段，并且带上探测超时", async () => {
     const seen = [];
     const healthy = await probeHealth("http://127.0.0.1:59857", {
         timeoutMs: 20,
         fetchImpl: async (url, options) => {
             seen.push({ url, signal: options.signal });
-            return { ok: true, json: async () => ({ ok: true }) };
+            return { ok: true, json: async () => ({ ok: true, app: "canvas-agent", pid: 12345 }) };
         },
     });
     assert.equal(healthy, true);
@@ -94,8 +95,20 @@ test("probeHealth 依 ok 字段判定，并且带上探测超时", async () => {
     await new Promise((resolve) => setTimeout(resolve, 60));
     assert.equal(seen[0].signal.aborted, true, "探测超时后信号要被中止");
 
-    assert.equal(await probeHealth("http://127.0.0.1:1", { fetchImpl: async () => ({ ok: true, json: async () => ({ ok: false }) }) }), false);
+    assert.equal(await probeHealth("http://127.0.0.1:1", { fetchImpl: async () => ({ ok: true, json: async () => ({ ok: true }) }) }), false, "缺少 app/pid 身份字段的服务不得误认成 Canvas Agent");
+    assert.equal(await probeHealth("http://127.0.0.1:1", { fetchImpl: async () => ({ ok: true, json: async () => ({ ok: true, app: "other-service", pid: 12345 }) }) }), false);
+    assert.equal(await probeHealth("http://127.0.0.1:1", { fetchImpl: async () => ({ ok: true, json: async () => ({ ok: false, app: "canvas-agent", pid: 12345 }) }) }), false);
     assert.equal(await probeHealth("http://127.0.0.1:1", { fetchImpl: async () => ({ ok: false, json: async () => ({}) }) }), false);
+    assert.equal(isCanvasAgentHealth({ ok: true, app: "canvas-agent", pid: 0 }), false);
+});
+
+test("isLoopbackHost 仅放行本机回环 Host 头", () => {
+    for (const host of ["127.0.0.1", "127.0.0.1:3180", "localhost:3180", "[::1]:3180", "LOCALHOST:3000"]) {
+        assert.equal(isLoopbackHost(host), true, host);
+    }
+    for (const host of ["", undefined, "evil.com:3180", "127.0.0.1.evil.com", "192.168.1.2:3180"]) {
+        assert.equal(isLoopbackHost(host), false, String(host));
+    }
 });
 
 test("横幅没拿到、但健康探测通过时同样算就绪（避免把可用状态误判成启动失败）", async () => {
