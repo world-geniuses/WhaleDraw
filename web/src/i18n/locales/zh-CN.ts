@@ -502,6 +502,7 @@ export default {
         import: "导入配置",
         export: "导出配置",
         imported: "配置与用户偏好已导入",
+        exportFailed: "无法导出完整配置，请重试",
         importedDirectConfig: "已导入本地直连配置",
         importedChannelCreated: "已新增渠道“{{name}}”，原有渠道未改动",
         importedChannelUpdated: "已更新渠道“{{name}}”的连接配置",

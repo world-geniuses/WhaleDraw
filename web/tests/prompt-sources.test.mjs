@@ -48,3 +48,42 @@ test("冷启动等待来源配置，禁用自动刷新时首屏只读取已启�
     assert.equal(usePromptSourceStore.getState().schedule.intervalMinutes, 30);
     assert.deepEqual(usePromptSourceStore.getState().sources, DEFAULT_PROMPT_SOURCES);
 });
+
+test("冷启动导出配置等待已保存的来源和刷新周期，读取失败时不下载", async (t) => {
+    const server = await createServer({
+        root: fileURLToPath(new URL("../", import.meta.url)),
+        server: { middlewareMode: true, hmr: false, ws: false },
+        optimizeDeps: { noDiscovery: true, include: [] },
+        ssr: { noExternal: ["file-saver"] },
+        plugins: [{
+            name: "capture-config-download",
+            enforce: "pre",
+            resolveId(id) { if (id === "file-saver") return "\0config-download"; },
+            load(id) { if (id === "\0config-download") return "export const downloads = []; export const saveAs = blob => downloads.push(blob);"; },
+        }],
+    });
+    t.after(() => server.close());
+    const previous = globalThis.localStorage;
+    globalThis.localStorage = { getItem: () => null };
+    t.after(() => { globalThis.localStorage = previous; });
+    const disk = Promise.withResolvers();
+    const { localForageStorage } = await server.ssrLoadModule("/src/lib/localforage-storage.ts");
+    localForageStorage.getItem = () => disk.promise;
+    const { exportAppConfig } = await server.ssrLoadModule("/src/services/config-file.ts");
+    const { downloads } = await server.ssrLoadModule("file-saver");
+    const pending = exportAppConfig();
+    await new Promise(setImmediate);
+    assert.equal(downloads.length, 0);
+    const custom = { id: "custom", name: "自定义", url: "https://example.test/custom.json", enabled: true };
+    disk.resolve(JSON.stringify({ version: 0, state: { sources: [custom], schedule: { intervalMinutes: 60 } } }));
+    await pending;
+    assert.equal(downloads.length, 1);
+    const { promptSources } = JSON.parse(await downloads[0].text());
+    assert.equal(promptSources.sources.find((source) => source.id === custom.id).url, custom.url);
+    assert.equal(promptSources.schedule.intervalMinutes, 60);
+    const { usePromptSourceStore } = await server.ssrLoadModule("/src/stores/use-prompt-source-store.ts");
+    localForageStorage.getItem = async () => { throw new Error("IndexedDB unavailable"); };
+    await usePromptSourceStore.persist.rehydrate();
+    await assert.rejects(exportAppConfig(), /导出/);
+    assert.equal(downloads.length, 1);
+});

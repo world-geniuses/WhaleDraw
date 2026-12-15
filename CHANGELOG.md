@@ -2,6 +2,8 @@
 
 ## Unreleased
 
++ [修复] 导出配置会等待提示词来源加载完成，读取失败时提示重试，避免下载不完整的备份。
+
 + [修复] DSH 升级保留恢复快照依赖的本地包，已生效且通过复查的插件在成功记录写入失败时保留新文件并暂停更新。版本弹窗会重新核对后台安装状态，提示词库在本地配置加载后再发起请求。
 
 + [调整] 专注 DSH 生态：移除 Codex、Claude、Codex Skills、独立 stdio MCP 与前端未使用的本地 Agent 面板代码，大幅精简插件依赖（移除 `@openai/codex`、`@modelcontextprotocol/sdk` 等），Release 仅打包内置 Agent 的 DSH 插件包。
