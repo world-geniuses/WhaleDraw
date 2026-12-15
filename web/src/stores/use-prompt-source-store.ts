@@ -31,8 +31,9 @@ type PromptSourceStore = {
 export const usePromptSourceStore = create<PromptSourceStore>()(
     persist(
         (set) => ({
-            sources: DEFAULT_PROMPT_SOURCES,
-            schedule: defaultSchedule,
+            // 配置恢复前不暴露默认源，也不启动调度。首次使用的默认值统一由 merge 填充。
+            sources: [],
+            schedule: { ...defaultSchedule, intervalMinutes: 0 },
             addSource: () => createPromptSource(),
             saveSource: (source) =>
                 set((state) => ({
@@ -46,6 +47,7 @@ export const usePromptSourceStore = create<PromptSourceStore>()(
         }),
         {
             name: PROMPT_SOURCE_STORE_KEY,
+            skipHydration: true,
             storage: createJSONStorage(() => localForageStorage),
             partialize: (state) => ({ sources: state.sources, schedule: state.schedule }),
             merge: (persisted, current) => {
@@ -59,3 +61,5 @@ export const usePromptSourceStore = create<PromptSourceStore>()(
         },
     ),
 );
+
+export const promptSourcesReady = usePromptSourceStore.persist.rehydrate();

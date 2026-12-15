@@ -54,7 +54,9 @@ test("更新 HTTP 接口使用本地 Release 夹具验证鉴权、校验、回�
             installs++;
             if (mode === "install-failure") { await writeFile(config, "坏配置"); throw new Error("测试安装失败"); }
             await rename(target, join(root, `retired-plugin-${installs}`));
-            await cp(join(dirname(file), "expected/package"), target, { recursive: true });
+            const prefix = "dsh-infinite-canvas@file:";
+            assert.ok(file.startsWith(prefix));
+            await cp(join(dirname(file.slice(prefix.length)), "expected/package"), target, { recursive: true });
             if (mode === "cancel-install") {
                 await writeFile(config, "待回滚配置");
                 installReady();

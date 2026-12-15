@@ -98,6 +98,9 @@ async function assertNoInterruptedUpdate(downloads) {
             status = record.status;
         }
         catch { throw new Error(`更新恢复记录损坏，已停止更新。请检查备份：${directory}`); }
+        if (status === "applied-unrecorded") {
+            throw new Error(`上次更新已生效但成功记录写入失败，已停止更新。请退出 DSH 并人工核对安装与备份：${directory}`);
+        }
         if (!["prepared", "installing", "installed", "rolled-back", "rollback-incomplete"].includes(status)
             || ["installing", "rollback-incomplete"].includes(status)
             || (status === "prepared" && await exists(join(directory, "previous-node_modules")))) {
@@ -129,27 +132,51 @@ async function readPackage(file, version, directory) {
 }
 
 async function pruneSuccessfulBackups(downloads, currentDirectory, profile) {
-    const manifestText = await readFile(join(profile, "package.json"), "utf8").catch(() => "");
+    const manifest = await readFile(join(profile, "package.json"), "utf8");
+    const references = [manifest];
     const installed = [];
+    const retired = [];
     for (const entry of await readdir(downloads, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue;
         const dir = join(downloads, entry.name);
         if (!inside(downloads, dir) || (await lstat(dir)).isSymbolicLink()) continue;
         const journal = join(dir, "recovery.json");
         const journalStat = await exists(journal);
-        if (!journalStat?.isFile()) continue;
-        let record;
-        try { record = JSON.parse(await readFile(journal, "utf8")); }
-        catch { continue; }
-        if (record.formatVersion !== 1 || record.status !== "installed") continue;
-        const resolved = await realpath(dir).catch(() => dir);
-        installed.push({ dir: resolved, mtimeMs: journalStat.mtimeMs, keep: resolved === currentDirectory || manifestText.includes(entry.name) });
+        const marker = join(dir, "retired.json");
+        if (!journalStat) {
+            if ((await exists(marker))?.isFile()) {
+                const record = JSON.parse(await readFile(marker, "utf8"));
+                if (record.formatVersion === 1 && record.status === "installed" && record.profile === profile) retired.push(dir);
+            }
+            continue;
+        }
+        if (!journalStat.isFile()) return;
+        const record = JSON.parse(await readFile(journal, "utf8"));
+        if (record.formatVersion !== 1 || record.profile !== profile || !Array.isArray(record.files)) return;
+        if (record.status !== "installed") {
+            references.push(...record.files.map(([, text]) => text));
+            continue;
+        }
+        installed.push({ dir, journal, marker, files: record.files, mtimeMs: journalStat.mtimeMs });
     }
-    installed.sort((left, right) => Number(right.keep) - Number(left.keep) || right.mtimeMs - left.mtimeMs);
-    let kept = 0;
-    for (const item of installed) {
-        if (item.keep || kept < KEEP_SUCCESSFUL_BACKUPS) { kept++; continue; }
-        await rm(item.dir, { recursive: true, force: true }).catch(() => {});
+    installed.sort((a, b) => Number(b.dir === currentDirectory) - Number(a.dir === currentDirectory) || b.mtimeMs - a.mtimeMs);
+    // 先选出完整快照，再计算它们引用的本地包，避免沿历史依赖链无限保留备份。
+    for (const [index, item] of installed.entries()) {
+        if (index < KEEP_SUCCESSFUL_BACKUPS || manifest.includes(basename(item.dir))) {
+            references.push(...item.files.map(([, text]) => text));
+        } else {
+            await rename(item.journal, item.marker);
+            retired.push(item.dir);
+        }
+    }
+    for (const dir of retired) {
+        if (references.some((text) => text?.includes(basename(dir)))) {
+            for (const name of ["previous-node_modules", "dependencies-backup.tgz", "source-backup.tgz", "expected"]) {
+                await rm(join(dir, name), { recursive: true, force: true });
+            }
+        } else {
+            await rm(dir, { recursive: true, force: true });
+        }
     }
 }
 
@@ -161,7 +188,7 @@ export async function installVerifiedBundle(manager, file, version, directory, s
     }
     const profile = await realpath(manager.profile.dir);
     if (failedGuardByProfile.has(profile)) {
-        throw new Error(`上次回滚未完成记录写入失败，已停止更新。请人工检查备份：${failedGuardByProfile.get(profile)}`);
+        throw new Error(failedGuardByProfile.get(profile));
     }
     directory = await realpath(directory);
     const downloads = join(profile, ".plugin-manager", "downloads");
@@ -171,6 +198,8 @@ export async function installVerifiedBundle(manager, file, version, directory, s
     const modules = join(profile, "node_modules");
     const target = join(modules, packageName);
     const previous = join(directory, "previous-node_modules");
+    // 从 link: 升级时显式指定包名，避免 pnpm 继续解析旧源码链接。
+    const spec = `${packageName}@file:${file}`;
     const change = manager.change;
     let intercepted = false;
     let restored = false;
@@ -181,7 +210,7 @@ export async function installVerifiedBundle(manager, file, version, directory, s
     };
     onProgress("waiting");
     manager.change = function (operation, request, reason) {
-        if (request.stage !== "install" || request.target !== file) return change.call(this, operation, request, reason);
+        if (request.stage !== "install" || request.target !== spec) return change.call(this, operation, request, reason);
         intercepted = true;
         restoreChange();
         return change.call(this, async (result) => {
@@ -217,7 +246,19 @@ export async function installVerifiedBundle(manager, file, version, directory, s
                 previousInventory: createHash("sha256").update(before).digest("hex"),
                 source: externalSource ? source : null, sourceArchiveSHA, dependencyArchiveSHA,
             }, null, 2);
-            const saveJournal = (status) => this.restoreFiles(new Map([[journalFile, buildJournal(status)]]));
+            const saveJournal = async (status) => this.restoreFiles(new Map([[journalFile, buildJournal(status)]]));
+            const saveGuard = async (status, message) => {
+                try {
+                    await saveJournal(status);
+                } catch {
+                    try {
+                        await saveJournal(status).catch(() => fs.writeFileSync(journalFile, buildJournal(status), "utf8"));
+                    } catch (guardError) {
+                        failedGuardByProfile.set(profile, `${message}，已停止更新。请人工检查备份：${directory}`);
+                        console.error(`无法写入更新恢复标记 ${journalFile}：${status}`, guardError);
+                    }
+                }
+            };
             if (externalSource) {
                 const copy = join(directory, "source-backup.tgz");
                 await pack({ ...backupOptions, file: copy, cwd: source }, ["."]);
@@ -229,6 +270,7 @@ export async function installVerifiedBundle(manager, file, version, directory, s
             // 保留旧树后重建独立副本，原生兼容性检查仍需读取安装前的依赖。
             try { await rename(modules, previous); }
             catch (error) { throw new Error(`无法保留旧依赖目录，可能被运行任务占用；尚未执行安装。${error.message}`); }
+            let verifiedApplied = false;
             try {
                 await saveJournal("installing");
                 signal?.throwIfAborted();
@@ -252,7 +294,11 @@ export async function installVerifiedBundle(manager, file, version, directory, s
                 }
                 signal?.throwIfAborted();
                 onProgress("installing");
-                const application = await operation(result);
+                const outcome = await operation(result);
+                // 与 DSH change 一致，未显式返回时读取宿主在 result 上记录的生效状态。
+                const application = outcome === undefined
+                    ? (result.application === "applied" && result.restartReason !== undefined ? "restart-required" : result.application)
+                    : outcome;
                 if (application !== "applied") signal?.throwIfAborted();
                 onProgress("checking-files");
                 if (!["applied", "restart-required"].includes(application) || result.bundle !== packageName) throw new Error("DSH 未确认安装成功。");
@@ -261,10 +307,15 @@ export async function installVerifiedBundle(manager, file, version, directory, s
                 if (await inventory(target, true) !== expected) throw new Error("安装后文件复查失败：文件缺失、被修改或多出文件。");
                 if (await inventory(previous) !== before || (externalSource && await inventory(source) !== sourceBefore)) throw new Error("旧依赖或源码完整性复查失败。");
                 if (application !== "applied") signal?.throwIfAborted();
+                verifiedApplied = application === "applied";
                 await saveJournal("installed");
                 await pruneSuccessfulBackups(downloads, directory, profile).catch(() => {});
                 return application;
             } catch (error) {
+                if (verifiedApplied) {
+                    await saveGuard("applied-unrecorded", "上次更新已生效但恢复记录写入失败");
+                    throw new Error(`新插件已生效，但成功记录写入失败：${error.message}。已保留新文件并停止更新，请退出 DSH 并人工核对安装与备份：${directory}`);
+                }
                 onProgress("rolling-back");
                 try {
                     // 异常的新目录也保留供调查；不用递归删除完成回滚。
@@ -281,17 +332,7 @@ export async function installVerifiedBundle(manager, file, version, directory, s
                     if (await inventory(modules) !== before || (externalSource && await inventory(source) !== sourceBefore)) throw new Error("原文件内容发生变化，请从备份人工恢复，避免覆盖并发修改。");
                     await saveJournal("rolled-back");
                 } catch (rollbackError) {
-                    const payload = buildJournal("rollback-incomplete");
-                    try {
-                        try {
-                            await this.restoreFiles(new Map([[journalFile, payload]]));
-                        } catch {
-                            await this.restoreFiles(new Map([[journalFile, payload]])).catch(() => fs.writeFileSync(journalFile, payload, "utf8"));
-                        }
-                    } catch (guardError) {
-                        failedGuardByProfile.set(profile, directory);
-                        console.error(`无法写入未完成回滚标记 ${journalFile}，请人工创建并写入：\n${payload}`, guardError);
-                    }
+                    await saveGuard("rollback-incomplete", "上次回滚未完成记录写入失败");
                     throw new Error(`${error.message} 回滚未完整完成：${rollbackError.message}。备份保留在 ${directory}，请勿继续更新。`);
                 }
                 if (signal?.aborted && error === signal.reason) return "cancelled";
@@ -301,7 +342,7 @@ export async function installVerifiedBundle(manager, file, version, directory, s
     };
     let pending;
     try {
-        pending = manager.installBundle(file, { enabled: true });
+        pending = manager.installBundle(spec, { enabled: true });
     } catch (error) {
         restoreChange();
         throw error;

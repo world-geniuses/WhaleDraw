@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { installPluginUpdate } from "../src/services/api/dsh-updates.ts";
+import { installPluginUpdate, watchPluginUpdate } from "../src/services/api/dsh-updates.ts";
 
 const info = { version: "1.0.1", token: "local-test" };
 const installed = { installed: true, version: info.version, restartRequired: true };
@@ -53,4 +53,69 @@ test("安装失败也关闭进度订阅并保留错误信息", async (t) => {
     t.mock.method(globalThis, "fetch", async () => Response.json({ error: "模拟安装失败" }, { status: 502 }));
     await assert.rejects(installPluginUpdate(info, () => {}), /模拟安装失败/);
     assert.equal(Events.current.closed, true);
+});
+
+for (const trigger of ["onopen", "onerror"]) test(`后台更新在 ${trigger} 时已完成，未收到终态也能结束订阅`, async (t) => {
+    const Events = mockEvents(t);
+    const current = { ...info, installing: false, installed: true };
+    t.mock.method(globalThis, "fetch", async () => Response.json(current));
+    const progress = [];
+    const results = [];
+    const stop = watchPluginUpdate(info.version, (event) => progress.push(event), (value) => results.push(value), assert.fail);
+    t.after(stop);
+    Events.current[trigger]();
+    await new Promise(setImmediate);
+    assert.deepEqual(results, [current]);
+    assert.equal(progress.at(-1).stage, "completed");
+    assert.ok(Events.current.closed);
+});
+
+test("后台断线时仍在安装，重连后清除已取消的进度，迟到响应不覆盖新状态", async (t) => {
+    const Events = mockEvents(t);
+    const first = Promise.withResolvers();
+    const responses = [first.promise, Response.json({ installing: true }), Response.json({ installing: false, installed: false })];
+    t.mock.method(globalThis, "fetch", () => responses.shift());
+    const results = [], progress = [];
+    const stop = watchPluginUpdate(info.version, (event) => progress.push(event), (value) => results.push(value), assert.fail);
+    t.after(stop);
+    Events.current.onopen();
+    Events.current.onerror();
+    await new Promise(setImmediate);
+    assert.equal(Events.current.closed, false);
+    assert.equal(results.length, 0);
+    Events.current.onopen();
+    await new Promise(setImmediate);
+    first.resolve(Response.json({ installing: false, installed: true }));
+    await new Promise(setImmediate);
+    assert.deepEqual(results, [{ installing: false, installed: false }]);
+    assert.equal(progress.at(-1), null);
+    assert.ok(Events.current.closed);
+});
+
+test("关闭弹窗后忽略未完成的终态查询", async (t) => {
+    const Events = mockEvents(t);
+    const pending = Promise.withResolvers();
+    t.mock.method(globalThis, "fetch", () => pending.promise);
+    const results = [];
+    const stop = watchPluginUpdate(info.version, () => {}, (value) => results.push(value), assert.fail);
+    Events.current.onmessage({ data: JSON.stringify({ stage: "failed" }) });
+    stop();
+    pending.resolve(Response.json({ installing: false, installed: false }));
+    await new Promise(setImmediate);
+    assert.deepEqual(results, []);
+    assert.ok(Events.current.closed);
+});
+
+test("后台安装失败后同步最新信息，保留失败进度并关闭订阅", async (t) => {
+    const Events = mockEvents(t);
+    const current = { ...info, installing: false, installed: false, available: true };
+    t.mock.method(globalThis, "fetch", async () => Response.json(current));
+    const results = [], progress = [];
+    const stop = watchPluginUpdate(info.version, (event) => progress.push(event), (value) => results.push(value), assert.fail);
+    t.after(stop);
+    Events.current.onmessage({ data: JSON.stringify({ stage: "failed" }) });
+    await new Promise(setImmediate);
+    assert.deepEqual(results, [current]);
+    assert.equal(progress.at(-1).stage, "failed");
+    assert.ok(Events.current.closed);
 });

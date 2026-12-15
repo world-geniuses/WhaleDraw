@@ -32,6 +32,9 @@ export function ConfigPromptSources() {
     const viewingSource = sources.find((item) => item.id === viewingId) || null;
     const intervalOptions = PROMPT_SOURCE_INTERVALS.map((value) => ({ value, label: t(`config.promptSources.intervals.${intervalKey(value)}`) }));
 
+    // 恢复完成后至少有内置源，避免用加载中的空配置覆盖本地数据。
+    if (!sources.length) return statusQuery.isError ? <p role="alert">{t("prompts.loadFailed")}</p> : null;
+
     const invalidatePrompts = async () => {
         await Promise.all([
             queryClient.invalidateQueries({ queryKey: ["prompts"] }),

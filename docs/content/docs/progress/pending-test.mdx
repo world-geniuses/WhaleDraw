@@ -5,6 +5,9 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- DSH 升级与恢复：在独立测试 profile 从源码链接副本连续升级四次，核对最近两次完整备份都能重装其配置引用的本地包，失去引用的旧包会被清理。模拟宿主已生效且文件复查通过后写入成功记录失败，核对新文件和配置保留，后续更新被阻断，界面提示人工核对。
+- 后台更新与提示词库：在安装即将结束时重开版本弹窗，或中途断开进度连接，确认恢复连接后能显示实际结果。关闭自动刷新、禁用内置源并添加自定义源后，冷启动直达提示词库，确认首屏只加载启用的来源。
+
 - 专注 DSH 架构瘦身（移除 Codex、Claude、Skills、独立 MCP）：删除 `canvas-agent` 中全部 Codex/Claude/Skills/MCP/版本检查源码，删除 `plugins/infinite-canvas/` 与前端 14 个未引用 Agent 面板组件、`use-agent-skill-store.ts`、`agent-url-bootstrap.ts`；精简 `canvas-agent/src/canvas/session.ts`、`http.ts`、`config.ts` 以及前端 `use-agent-store.ts`、`canvas-agent.ts`；从 `canvas-agent` 和 `plugins/dsh-infinite-canvas` 移除 `@openai/codex`、`@modelcontextprotocol/sdk`、`gray-matter`、`strip-ansi`、`yaml` 依赖，并精简 `dsh-plugin-release.yml` 仅上传内置 Agent 的 DSH 安装包。已完成锁文件刷新、`canvas-agent` 构建与 14 项单测通过、`web` `tsc --noEmit` 零报错通过、DSH 插件生产构建与 64 项非跳过单测全部通过（同时修复 macOS `/var` 软链下 `verified-install.mjs` 误报配置路径越界的 Bug 以及 `canvas-client.test.mjs` 的 DOM 沙箱缺失），已通过 `.tgz` 安装到本地 `desktop` profile（清理 47 个废弃依赖，耗时 5.8 秒）并核对源码目录完整；重启 DSH Desktop 后的实际界面与 Agent 交互待手动验收。
 
 - Canvas Agent 存储保护、健康身份校验与安全收口（P1-2 / P1-6 剩余 / P1-8 部分）：`config.ts` 改为原子替换写入，遇到损坏 JSON 先改名备份 `.corrupt-*` 不直接覆盖；`/health` 增加 `app: "canvas-agent"` 与 `pid` 字段，DSH 插件健康探测与就绪校验均验证该身份，避免误连占用同端口的其他服务；`bridge-config` 增加回环 `Host` 头校验；静态资源服务 `sirv` 改为 `dev: process.env.NODE_ENV !== "production"`；`http.ts` 收口 CORS（未授权来源不再回显 `Access-Control-Allow-Origin`，`/health` 与 `/config` 同样受来源校验）且 token 改用 `crypto.timingSafeEqual`。已更新对应单元测试，尚未执行构建与测试运行。

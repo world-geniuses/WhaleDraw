@@ -1,7 +1,7 @@
 import localforage from "localforage";
 
 import { runPromptSource, type RawPrompt } from "./prompt-source-runtime";
-import { usePromptSourceStore } from "@/stores/use-prompt-source-store";
+import { promptSourcesReady, usePromptSourceStore } from "@/stores/use-prompt-source-store";
 import i18n from "@/i18n";
 import type { PromptSource } from "./prompt-source-presets";
 
@@ -123,6 +123,11 @@ async function getSourcePrompts(source: PromptSource): Promise<Prompt[]> {
     return (await readSourceCache(source.id))?.items || [];
 }
 
+async function waitForPromptSources() {
+    await promptSourcesReady;
+    if (!usePromptSourceStore.persist.hasHydrated()) throw new Error(i18n.t("prompts.loadFailed"));
+}
+
 async function getAllPrompts(): Promise<Prompt[]> {
     const settled = await Promise.all(
         enabledSources().map(async (source) => {
@@ -137,6 +142,7 @@ async function getAllPrompts(): Promise<Prompt[]> {
 }
 
 export async function fetchPrompts({ keyword = "", tag = [], category = ALL_PROMPTS_OPTION, page = 1, pageSize = 20 }: { keyword?: string; tag?: string[]; category?: string; page?: number; pageSize?: number } = {}) {
+    await waitForPromptSources();
     const items = await getAllPrompts();
     const normalizedKeyword = keyword.trim().toLowerCase();
     const normalizedPage = Math.max(1, page);
@@ -185,6 +191,7 @@ export async function refreshDueSources(maxAgeMs: number): Promise<PromptSourceR
 }
 
 export async function fetchPromptSourceStatuses(): Promise<Record<string, PromptSourceStatus>> {
+    await waitForPromptSources();
     const entries = await Promise.all(
         usePromptSourceStore.getState().sources.map(async (source) => {
             const cache = await readSourceCache(source.id);
