@@ -6,6 +6,7 @@ import { logger } from "../utils/logger.js";
 import { buildCanvasToolRequest } from "./operations.js";
 import type { ToolName } from "./schemas.js";
 import { compactCanvasState, compactNode, isToolName, parseToolInput } from "./tools.js";
+import { hydrateLocalImages, sanitizeToolResult } from "./local-image.js";
 import type { CanvasSnapshot } from "./types.js";
 
 type PendingRequest = { clientId: string; resolve: (value: unknown) => void; reject: (error: Error) => void };
@@ -147,9 +148,10 @@ export class CanvasSession {
         if (!isToolName(name)) throw new Error(`未知工具：${String(name)}`);
         logger.info("Canvas tool called", { name, input: rawInput, targetClientId: this.targetClientId });
         const input = parseToolInput(name, rawInput) as Record<string, unknown>;
+        hydrateLocalImages(input);
         if (SITE_TOOLS.has(name)) {
             if (!this.clients.size) throw new Error("当前没有已连接网页");
-            return await this.requestCanvasTool(name, input);
+            return sanitizeToolResult(await this.requestCanvasTool(name, input));
         }
         const readTool = ["canvas_get_state", "canvas_get_selection", "canvas_export_snapshot"].includes(name);
         if (readTool && (!this.clients.size || !this.canvasState)) throw new Error("当前没有已连接画布");
@@ -160,7 +162,7 @@ export class CanvasSession {
         }
         if (!this.clients.size) throw new Error("当前没有已连接画布");
         const request = buildCanvasToolRequest(name, input, this.canvasState);
-        return await this.requestCanvasTool(request.name, request.input);
+        return sanitizeToolResult(await this.requestCanvasTool(request.name, request.input));
     }
 
     /** 向目标网页发送工具请求并等待调用结果。 */
