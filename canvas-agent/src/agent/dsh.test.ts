@@ -22,14 +22,14 @@ test("DSH 专用 HTTP 通道隔离双会话、占用、重绑与断连，普通 
     const pages: Page[] = [];
     const connectPage = (clientId: string, projectId?: string) => {
         const page = new Page();
-        canvas.openEvents(new URL(`http://localhost/events?clientId=${clientId}`), page as unknown as ServerResponse, "");
+        canvas.openEvents(new URL(`http://localhost/events?clientId=${clientId}`), page as unknown as ServerResponse);
         canvas.updateState(projectId ? { projectId, title: projectId, nodes: [], connections: [], selectedNodeIds: [], viewport: { x: 0, y: 0, k: 1 } } : null, clientId);
         pages.push(page);
         return page;
     };
     const first = connectPage("client-a", "canvas-a");
     const second = connectPage("client-b", "canvas-b");
-    canvas.bindClient("client-b");
+    canvas.activateClient("client-b");
     const app = express();
     app.use(express.json());
     app.use((req, res, next) => { if (req.headers["x-canvas-agent-token"] !== "fixture") res.sendStatus(401); else next(); });
@@ -155,7 +155,7 @@ test("DSH 画布观察只给订阅页面完整快照，不抢占两个会话，�
     assert.deepEqual(events(observerA, "dsh_canvas_state").at(-1), { projectId: "canvas-a", snapshot: canvas.canvasStateForClient("owner-a") });
     assert.equal(events(observerB, "dsh_canvas_state").length, 0);
     await watch("observer-b", "canvas-b");
-    canvas.bindClient("owner-b");
+    canvas.activateClient("owner-b");
     const counts = [ownerA, ownerB, observerA, observerB, manual].map((target) => events(target, "dsh_canvas_state").length);
     const listCount = events(observerA, "dsh_canvases").length;
     const node = { id: "a-text", type: "text", position: { x: 1, y: 2 }, width: 200, height: 100, metadata: { text: "完整正文", custom: { untrimmed: true } } };

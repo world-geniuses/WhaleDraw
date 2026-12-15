@@ -347,10 +347,14 @@ test("DSH 原生事务：pnpm 失败后完整恢复依赖树、manifest 和锁�
 
 test("DSH 原生安装事务 + pnpm：link 和连续正式包升级保留源码", nativeOptions, async (t) => {
     const f = await fixture(t, true);
-    for (const version of ["1.0.1", "1.0.2"]) {
+    const updates = [];
+    for (const version of ["1.0.1", "1.0.2", "1.0.3", "1.0.4"]) {
         const { file, directory } = await f.build(version);
         const result = await installVerifiedBundle(f.manager, file, version, directory);
         assert.equal(result.application, "restart-required", JSON.stringify(result));
+        updates.push({ file, directory });
+        if (updates.length >= 3) assert.ok((await lstat(updates.at(-3).file)).isFile());
+        if (updates.length === 4) await assert.rejects(lstat(updates[0].directory), { code: "ENOENT" });
         assert.equal(await readFile(join(f.source, "keep.txt"), "utf8"), "源码必须保留");
         assert.equal(await readFile(join(f.modules, "other-plugin/keep.txt"), "utf8"), "其他插件");
     }
@@ -403,4 +407,148 @@ test("Windows 文件编号精度碰撞不会把不同内容归档为同一硬链
     assert.ok(collisions >= 2, "必须让 tar 实际读到两个相同的有损文件编号");
     assert.equal(result.application, "restart-required", JSON.stringify(result));
     for (const [index, path] of paths.entries()) assert.equal(await readFile(path, "utf8"), `不同内容 ${index}`);
+});
+
+test("operation 返回 applied 后收到取消信号不回滚磁盘文件", async (t) => {
+    const f = await fixture(t);
+    const controller = new AbortController();
+    f.manager.installBundle = function (file) {
+        return this.change(async (result) => {
+            await f.installFiles();
+            result.bundle = name;
+            controller.abort(new DOMException("晚到的取消信号", "AbortError"));
+            return "applied";
+        }, { stage: "install", target: file });
+    };
+    const { file, directory } = await f.build("1.0.1");
+    const result = await installVerifiedBundle(f.manager, file, "1.0.1", directory, controller.signal);
+    assert.equal(result.application, "applied");
+    assert.equal(JSON.parse(await readFile(join(f.modules, name, "package.json"))).version, "1.0.1");
+    assert.equal(JSON.parse(await readFile(join(directory, "recovery.json"))).status, "installed");
+});
+
+test("异步调用 change 的 installBundle 仍能进入安全事务并恢复入口", async (t) => {
+    const f = await fixture(t);
+    const originalChange = f.manager.change;
+    f.manager.installBundle = async function (file) {
+        await Promise.resolve();
+        return this.change(async (result) => {
+            await f.installFiles();
+            result.bundle = name;
+            return "restart-required";
+        }, { stage: "install", target: file });
+    };
+    const { file, directory } = await f.build("1.0.1");
+    const result = await installVerifiedBundle(f.manager, file, "1.0.1", directory);
+    assert.equal(result.application, "restart-required");
+    assert.equal(f.manager.change, originalChange, "事务完成后必须还原 manager.change");
+    assert.equal(JSON.parse(await readFile(join(directory, "recovery.json"))).status, "installed");
+});
+
+test("保留最近 2 次成功更新备份，自动清理更早成功备份但不清理失败记录或外部源码", async (t) => {
+    const f = await fixture(t);
+    const failed = await f.build("1.0.0");
+    const originalInstall = f.manager.installBundle;
+    f.manager.installBundle = function (file) {
+        return this.change(async () => { throw new Error("模拟失败"); }, { stage: "install", target: file });
+    };
+    assert.equal((await installVerifiedBundle(f.manager, failed.file, "1.0.0", failed.directory)).application, "failed");
+    f.manager.installBundle = originalInstall;
+    const dirs = [];
+    for (const version of ["1.0.1", "1.0.2", "1.0.3"]) {
+        const next = await f.build(version);
+        assert.equal((await installVerifiedBundle(f.manager, next.file, version, next.directory)).application, "restart-required");
+        dirs.push(next.directory);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    await assert.rejects(lstat(dirs[0]), { code: "ENOENT" }, "第 3 次成功更新后应清理最早的成功备份");
+    assert.ok((await lstat(dirs[1])).isDirectory(), "倒数第 2 次成功备份应保留");
+    assert.ok((await lstat(dirs[2])).isDirectory(), "最新成功备份应保留");
+    assert.ok((await lstat(failed.directory)).isDirectory(), "失败回滚记录绝不自动清理");
+    assert.equal(await readFile(join(f.source, "keep.txt"), "utf8"), "源码必须保留");
+});
+
+test("rollback-incomplete 写盘全部失败时在内存阻断后续更新", async (t) => {
+    const f = await fixture(t);
+    const restore = f.manager.restoreFiles;
+    let failRollbackJournal = false;
+    f.manager.restoreFiles = async function (files) {
+        if (failRollbackJournal) throw new Error("模拟配置与记录同时写盘失败");
+        return restore.call(this, files);
+    };
+    f.manager.installBundle = function (file) {
+        return this.change(async () => {
+            failRollbackJournal = true;
+            throw new Error("模拟安装失败");
+        }, { stage: "install", target: file });
+    };
+    const first = await f.build("1.0.1");
+    t.mock.method(fs, "writeFileSync", () => { throw new Error("模拟同步写盘也失败"); });
+    const failedResult = await installVerifiedBundle(f.manager, first.file, "1.0.1", first.directory);
+    assert.equal(failedResult.application, "failed");
+    assert.match(failedResult.error.diagnostic, /回滚未完整完成/);
+    failRollbackJournal = false;
+    const second = await f.build("1.0.2");
+    await assert.rejects(installVerifiedBundle(f.manager, second.file, "1.0.2", second.directory), /上次回滚未完成记录写入失败/);
+});
+
+test("连续本地包升级只清理已无快照引用的安装包", async (t) => {
+    const f = await fixture(t);
+    const manifest = join(f.profile, "package.json");
+    f.manager.installBundle = function (file) {
+        return this.change(async (result) => {
+            await f.installFiles();
+            const config = JSON.parse(await readFile(manifest, "utf8"));
+            config.dependencies[name] = "file:" + relative(f.profile, file.slice(`${name}@file:`.length));
+            await writeFile(manifest, JSON.stringify(config));
+            result.bundle = name;
+            return "restart-required";
+        }, { stage: "install", target: file });
+    };
+    const updates = [];
+    for (const version of ["1.0.1", "1.0.2", "1.0.3", "1.0.4"]) {
+        const next = await f.build(version);
+        assert.equal((await installVerifiedBundle(f.manager, next.file, version, next.directory)).application, "restart-required");
+        updates.push(next);
+        if (updates.length < 3) continue;
+        const snapshot = JSON.parse(await readFile(join(updates.at(-2).directory, "recovery.json")));
+        const saved = JSON.parse(new Map(snapshot.files).get(manifest));
+        const dependency = join(f.profile, saved.dependencies[name].slice("file:".length));
+        assert.equal(dependency, updates.at(-3).file);
+        assert.ok((await lstat(dependency)).isFile());
+        await assert.rejects(lstat(join(updates.at(-3).directory, "previous-node_modules")), { code: "ENOENT" });
+    }
+    await assert.rejects(lstat(updates[0].directory), { code: "ENOENT" });
+});
+
+test("applied 且文件复查通过后写入 installed 失败，保留新文件和配置并阻断下次更新", async (t) => {
+    const f = await fixture(t);
+    const manifest = join(f.profile, "package.json");
+    const first = await f.build("1.0.1");
+    const journal = join(await realpath(first.directory), "recovery.json");
+    const restore = f.manager.restoreFiles;
+    f.manager.restoreFiles = async function (files) {
+        if (files.has(journal) && JSON.parse(files.get(journal)).status === "installed") throw new Error("磁盘已满");
+        return restore.call(this, files);
+    };
+    f.manager.installBundle = function (file) {
+        return this.change(async (result) => {
+            await f.installFiles();
+            assert.equal(file, `${name}@file:${first.file}`);
+            await writeFile(manifest, JSON.stringify({ dependencies: { [name]: "file:" + first.file } }));
+            result.bundle = name;
+            result.application = "applied";
+        }, { stage: "install", target: file });
+    };
+    const stages = [];
+    const result = await installVerifiedBundle(f.manager, first.file, "1.0.1", first.directory, undefined, (stage) => stages.push(stage));
+    assert.equal(result.application, "failed");
+    assert.match(result.error.diagnostic, /已生效.*磁盘已满/);
+    assert.ok(!stages.includes("rolling-back"));
+    assert.equal(JSON.parse(await readFile(join(f.modules, name, "package.json"))).version, "1.0.1");
+    assert.equal(JSON.parse(await readFile(manifest)).dependencies[name], "file:" + first.file);
+    assert.equal(JSON.parse(await readFile(journal)).status, "applied-unrecorded");
+    const second = await f.build("1.0.2");
+    const blocked = await installVerifiedBundle(f.manager, second.file, "1.0.2", second.directory);
+    assert.match(blocked.error.diagnostic, /已停止更新/);
 });

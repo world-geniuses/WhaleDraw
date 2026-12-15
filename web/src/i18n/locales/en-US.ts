@@ -502,6 +502,7 @@ export default {
         import: "Import settings",
         export: "Export settings",
         imported: "Settings and preferences imported",
+        exportFailed: "Could not export all settings. Please try again.",
         importedDirectConfig: "Local direct connection settings imported",
         importedChannelCreated: "Added provider “{{name}}” without changing existing providers",
         importedChannelUpdated: "Updated connection settings for provider “{{name}}”",

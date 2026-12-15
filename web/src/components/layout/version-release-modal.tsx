@@ -5,7 +5,7 @@ import { useTranslation } from "react-i18next";
 import { useVersionCheck } from "@/hooks/use-version-check";
 import { APP_VERSION, IS_DSH_PLUGIN } from "@/constant/env";
 import { RELEASE_REPOSITORY, RELEASE_SOURCE_URL } from "@/services/api/releases";
-import { cancelPluginUpdate, fetchPluginUpdateInfo, installPluginUpdate, type PluginUpdateInfo, type PluginUpdateProgress } from "@/services/api/dsh-updates";
+import { cancelPluginUpdate, fetchPluginUpdateInfo, installPluginUpdate, watchPluginUpdate, type PluginUpdateInfo, type PluginUpdateProgress } from "@/services/api/dsh-updates";
 import { flushCanvasStorage } from "@/stores/canvas/use-canvas-store";
 
 function getTagColor(type: string) {
@@ -60,11 +60,23 @@ export function VersionReleaseModal({ className, style }: VersionReleaseModalPro
     const [updating, setUpdating] = useState(false);
     const [updateProgress, setUpdateProgress] = useState<PluginUpdateProgress | null>(null);
     useEffect(() => {
+        if ((!open || checking) && !updating) setUpdateProgress(null);
+    }, [open, checking, updating]);
+    useEffect(() => {
+        if (!open || checking || !IS_DSH_PLUGIN || !updateInfo?.installing || updating) return;
+        return watchPluginUpdate(updateInfo.version, setUpdateProgress, (info) => {
+            setUpdateError("");
+            setUpdateInfo(info);
+        }, (reason) => setUpdateError(reason.message));
+    }, [open, checking, updateInfo?.installing, updateInfo?.version, updating]);
+    useEffect(() => {
         if (!open || checking || !IS_DSH_PLUGIN || error) return;
         const controller = new AbortController();
         setUpdateInfo(null);
         setUpdateError("");
-        void fetchPluginUpdateInfo(latestVersion, controller.signal).then(setUpdateInfo).catch((reason) => {
+        void fetchPluginUpdateInfo(latestVersion, controller.signal).then((info) => {
+            if (!controller.signal.aborted) setUpdateInfo(info);
+        }).catch((reason) => {
             if (!controller.signal.aborted) setUpdateError(reason instanceof Error ? reason.message : t("version.installFailed"));
         });
         return () => controller.abort();

@@ -14,7 +14,6 @@ import { reloadCanvasStorage, useCanvasStore } from "@/stores/canvas/use-canvas-
 import { useCanvasUiStore } from "@/stores/canvas/use-canvas-ui-store";
 import { useCanvasObserverStore } from "@/stores/canvas/use-canvas-observer-store";
 import { exportCanvasProjects } from "@/lib/canvas/canvas-export";
-import { hasAgentUrlBootstrap } from "@/lib/agent/agent-url-bootstrap";
 import { IS_DSH_PLUGIN } from "@/constant/env";
 
 export default function CanvasPage() {
@@ -40,8 +39,7 @@ export default function CanvasPage() {
     const agentMode = mode === "new" || mode === "recent" || mode === "choose";
     const agentQuery = agentMode ? `?${searchParams.toString()}` : "";
     const enterProject = (id: string) => {
-        const agentHash = hasAgentUrlBootstrap(window.location.hash) ? window.location.hash : "";
-        navigate(`/canvas/${id}${agentQuery}${agentHash}`, { replace: Boolean(agentHash) });
+        navigate(`/canvas/${id}${agentQuery}`);
     };
     const createAndEnter = () => enterProject(createProject(t("canvas.defaultTitle", { count: projects.length + 1 })));
     const importCanvas = async (file?: File) => {

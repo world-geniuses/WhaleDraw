@@ -84,6 +84,14 @@ export function AppConfigPanel({ showDoneButton = false, initialTab = "channels"
         clearPromptContinue();
     };
 
+    const saveConfigFile = async () => {
+        try {
+            await exportAppConfig();
+        } catch {
+            message.error(t("config.exportFailed"));
+        }
+    };
+
     const loadConfigFile = async (file: File) => {
         try {
             await importAppConfig(file);
@@ -173,7 +181,7 @@ export function AppConfigPanel({ showDoneButton = false, initialTab = "channels"
                     <Button icon={<Upload className="size-4" />} onClick={() => configInputRef.current?.click()}>
                         {t("config.import")}
                     </Button>
-                    <Button icon={<Download className="size-4" />} onClick={exportAppConfig}>
+                    <Button icon={<Download className="size-4" />} onClick={saveConfigFile}>
                         {t("config.export")}
                     </Button>
                     <input ref={configInputRef} type="file" accept="application/json,.json" className="hidden" onChange={(event) => event.target.files?.[0] && void loadConfigFile(event.target.files[0])} />

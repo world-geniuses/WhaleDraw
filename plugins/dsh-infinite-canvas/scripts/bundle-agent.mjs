@@ -12,5 +12,5 @@ export async function bundleAgent() {
     if (relative(fileURLToPath(new URL("../dist/", import.meta.url)), fileURLToPath(destination)) !== "agent") throw new Error("内置 Agent 目标目录异常");
     await rm(destination, { recursive: true, force: true });
     await mkdir(destination, { recursive: true });
-    for (const path of ["dist", "package.json", "agent-instructions.md", "README.md"]) await cp(new URL(path, source), new URL(path, destination), { recursive: true });
+    for (const path of ["dist", "package.json", "README.md"]) await cp(new URL(path, source), new URL(path, destination), { recursive: true });
 }

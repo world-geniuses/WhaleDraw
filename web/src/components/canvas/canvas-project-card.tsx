@@ -9,7 +9,6 @@ import { useCanvasObserverStore } from "@/stores/canvas/use-canvas-observer-stor
 import { useThemeStore } from "@/stores/use-theme-store";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { exportCanvasProjects } from "@/lib/canvas/canvas-export";
-import { hasAgentUrlBootstrap } from "@/lib/agent/agent-url-bootstrap";
 
 export function CanvasProjectCard({ project }: { project: CanvasProject }) {
     const { i18n, t } = useTranslation();
@@ -30,8 +29,7 @@ export function CanvasProjectCard({ project }: { project: CanvasProject }) {
     const selected = !controlled && selectedIds.includes(project.id);
     const isControlled = () => useCanvasObserverStore.getState().controls.some((control) => control.projectId === project.id);
     const open = () => {
-        const agentHash = hasAgentUrlBootstrap(window.location.hash) ? window.location.hash : "";
-        navigate(`/canvas/${project.id}${searchParams.toString() ? `?${searchParams.toString()}` : ""}${agentHash}`, { replace: Boolean(agentHash) });
+        navigate(`/canvas/${project.id}${searchParams.toString() ? `?${searchParams.toString()}` : ""}`);
     };
     const saveTitle = () => {
         if (!isControlled()) renameProject(project.id, editingTitle);

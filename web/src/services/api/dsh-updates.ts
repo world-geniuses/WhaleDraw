@@ -30,16 +30,77 @@ export function fetchPluginUpdateInfo(version: string, signal: AbortSignal) {
     return request<PluginUpdateInfo>("info", version, { signal });
 }
 
+export function subscribePluginUpdateProgress(
+    version: string,
+    onProgress: (progress: PluginUpdateProgress) => void,
+    initialStage: PluginUpdateProgress["stage"] = "checking",
+    onOpen?: () => void,
+) {
+    const events = new EventSource(`${appPath}/plugin-update-progress?${new URLSearchParams({ version })}`);
+    if (onOpen) events.onopen = onOpen;
+    let latest: PluginUpdateProgress = { stage: initialStage };
+    events.onmessage = (event) => {
+        try {
+            latest = JSON.parse(event.data);
+            onProgress(latest);
+        } catch {
+            // 忽略单条损坏事件，不中断后续进度接收。
+        }
+    };
+    events.onerror = () => {
+        // 主动安装由 POST 返回最终结果。后台观察保留 EventSource 的原生重连。
+        if (!onOpen) events.close();
+        onProgress({ ...latest, disconnected: true });
+    };
+    return () => events.close();
+}
+
+export function watchPluginUpdate(
+    version: string,
+    onProgress: (progress: PluginUpdateProgress | null) => void,
+    onInfo: (info: PluginUpdateInfo) => void,
+    onError: (error: Error) => void,
+) {
+    let pending: AbortController | undefined;
+    let stopped = false;
+    const stop = () => {
+        stopped = true;
+        pending?.abort();
+        unsubscribe();
+    };
+    const reconcile = async (terminal?: PluginUpdateProgress) => {
+        if (stopped) return;
+        pending?.abort();
+        const controller = new AbortController();
+        pending = controller;
+        try {
+            const info = await fetchPluginUpdateInfo(version, controller.signal);
+            if (controller.signal.aborted || info.installing) return;
+            stop();
+            onProgress(info.installed ? { stage: "completed" } : terminal ?? null);
+            onInfo(info);
+        } catch (error) {
+            if (controller.signal.aborted) return;
+            if (terminal) stop();
+            onError(error as Error);
+        }
+    };
+    const unsubscribe = subscribePluginUpdateProgress(version, (progress) => {
+        if (stopped) return;
+        onProgress(progress);
+        if (["completed", "cancelled", "failed"].includes(progress.stage)) void reconcile(progress);
+        else if (progress.disconnected) void reconcile();
+    }, "checking", () => void reconcile());
+    return stop;
+}
+
 export async function installPluginUpdate(info: PluginUpdateInfo, onProgress: (progress: PluginUpdateProgress) => void) {
-    const events = new EventSource(`${appPath}/plugin-update-progress?${new URLSearchParams({ version: info.version })}`);
-    let latest: PluginUpdateProgress = { stage: "checking" };
-    events.onmessage = (event) => { latest = JSON.parse(event.data); onProgress(latest); };
-    events.onerror = () => { events.close(); onProgress({ ...latest, disconnected: true }); };
+    const unsubscribe = subscribePluginUpdateProgress(info.version, onProgress);
     try {
         return await request<{ installed: true; version: string; restartRequired: boolean } | { cancelled: true; message: string }>("install", info.version, {
             method: "POST", headers: { "X-DSH-Update-Token": info.token },
         });
-    } finally { events.close(); }
+    } finally { unsubscribe(); }
 }
 
 export function cancelPluginUpdate(info: PluginUpdateInfo) {

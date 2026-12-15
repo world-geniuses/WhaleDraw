@@ -220,7 +220,7 @@ export function DshCanvasBridge() {
                     result = snapshot;
                     await flushCanvasStorage();
                     await postState(bridge.url, bridge.token, clientId, snapshot);
-                } else if (call.name.startsWith("canvas_") && call.name !== "canvas_create_attachment_nodes") {
+                } else if (call.name.startsWith("canvas_")) {
                     const snapshot = useAgentStore.getState().canvasContext?.snapshot;
                     if (!snapshot) throw new Error("请先打开画布");
                     result = snapshot;
